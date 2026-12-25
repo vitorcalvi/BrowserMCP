@@ -82,8 +82,14 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     const work = !tool || usesBrowser(tool);
     if (work) state.calls++;
     try { result = await fn(); } catch (err) { result = fail(err); } finally { if (work) state.calls--; }
+    if (!work && !result.isError) return result;
     const secrets = await rt.sessionSecrets(sessionId).catch(() => new Set<string>());
-    return secrets.size ? { ...result, content: redactContent(result.content, secrets) } : result;
+    if (!secrets.size) return result;
+    return {
+      ...result,
+      content: redactContent(result.content, secrets),
+      ...(result._meta && { _meta: redactValue(result._meta, secrets) }),
+    };
   };
   // v2 ServerContext carries request state under `mcpReq`; the cancellation signal is the piece we use.
   const requestSignal = (ctx: unknown): AbortSignal | undefined => (ctx as { mcpReq?: { signal?: AbortSignal } }).mcpReq?.signal;
@@ -91,16 +97,16 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   // Four tools (browser_run_code, browser_snapshot, browser_tabs, browser_docs), Playwright's vocabulary.
   const browser = api.browser;
   const host = createPwHost(browser, { rt, sessionId, state });
-  const pages = async () => (await browser.tabs.list().catch(() => [])).filter(t => t.id && t.state === 'active');
+  const pages = async () => (await browser.tabs.list()).filter(t => t.id && t.state === 'active');
   const prelude = async () => {
-    const open = await pages();
-    if (state.current && !open.some(t => t.id === state.current)) state.current = undefined;
-    const current = open.find(t => t.id === state.current);
+    const open = await pages().catch(() => undefined);
+    const current = open?.find(t => t.id === state.current);
+    if (open && !current) state.current = undefined;
     const frames = current ? await host('frames', { page: current.id }).then(r => (r as { value: unknown }).value).catch(() => []) : [];
-    return { current: current ? { id: current.id, url: current.url ?? 'about:blank', frames } : null, pages: open.map(t => ({ id: t.id!, url: t.url ?? 'about:blank' })) };
+    return { current: current ? { id: current.id, url: current.url ?? 'about:blank', frames } : null, pages: (open ?? []).map(t => ({ id: t.id!, url: t.url ?? 'about:blank' })) };
   };
   const pageSection = async (): Promise<string> => {
-    const open = await pages();
+    const open = await pages().catch(() => []);
     const current = open.find(t => t.id === state.current);
     if (!current) return open.length ? `### Page\n- No current page (${open.length} open; browser_tabs select one)` : '';
     return `### Page\n- URL: ${current.url ?? 'about:blank'}\n- Title: ${current.title ?? ''}${open.length > 1 ? `\n- ${open.length} pages open in this session (browser_tabs list)` : ''}`;
@@ -215,7 +221,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     }),
     annotations: { openWorldHint: true },
   }, async ({ action, index, tabId, url, query, keep }) => run(() => inTurn(async running => {
-    const open = await pages();
+    const open = await pages().catch(() => []);
     const byIndex = (i: number | undefined) => {
       const id = i === undefined ? state.current : open[i]?.id;
       if (!id) throw new ActionError('invalid_args', i === undefined ? 'There is no current page.' : `No page at index ${i}.`, 'Call browser_tabs {action:"list"}.');

@@ -12,6 +12,8 @@
 - fix: the extension reconnects after a failed handshake, writes its journal in batches without losing entries, and no longer misses the first events of a stream
 - fix: a page script that failed to load is loaded again on the next call instead of failing until the extension restarts; code in frames of other sites runs in the right frame
 - fix: redaction keeps JSON valid and also covers form-encoded secrets; `diff` counts removed text lines; waiting for content no longer takes the browser's error page for a loaded one
+- fix: a reset or cancel that arrives while a `browser_run_code` call is being prepared stops it from running, and a tool that changes pages no longer runs next to an unfinished operation of a stopped call
+- fix: secrets are also redacted from a result's `_meta`; a failed tab listing no longer makes the session forget its current page; `browser_docs` no longer scans open pages for secrets
 - fix: two calls for the same tab at once share one page object, and a closed tab's page is not kept
 - fix: `goBack` and `goForward` return `null` when there is no history entry, as in Playwright; `content({ includeShadow: true })` and `newPage({ background: false })` fail with `not_supported` instead of being ignored
 - perf: large Native Messaging and socket messages are read in linear time
