@@ -96,7 +96,12 @@ export class JsSession {
         if (!done) return this.failure('js_busy', 'An earlier browser operation is still completing.', 'browser_docs {topic:"status"} shows javascript.pendingCalls; run again when it is 0.');
         if (opts.signal?.aborted) return this.failure('js_cancelled', 'This call was cancelled before execution.');
         opts.onStart?.();
-        return this.withPrelude().then(prelude => this.execute(code, opts.timeoutMs ?? 300_000, opts.signal, prelude));
+        return this.withPrelude().then(prelude => {
+          if (this.disposed) return this.failure('js_closed', 'JavaScript session was closed.');
+          if (generation !== this.generation) return this.failure('js_reset', 'The session changed before this queued call could start.', 'Inspect the session and resubmit only the code you still need.');
+          if (opts.signal?.aborted) return this.failure('js_cancelled', 'This call was cancelled before execution.');
+          return this.execute(code, opts.timeoutMs ?? 300_000, opts.signal, prelude);
+        });
       });
     }).then(async result => { await opts.onEnd?.(); return result; });
     this.tail = next.catch(() => {});
@@ -113,12 +118,12 @@ export class JsSession {
   async turn<T>(fn: (running?: { seconds: number }) => Promise<T>, opts: { waitMs: number; readOnly?: boolean }): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const ready = this.tail.then(() => this.settled(DRAIN_WAIT_MS));
-    const late = new Promise<'late'>(resolve => { timer = setTimeout(() => resolve('late'), opts.waitMs); });
+    const late = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), opts.waitMs); });
     let ran = false;
     const next = Promise.race([ready, late]).then(r => {
       clearTimeout(timer);
-      if (r === 'late' && opts.readOnly) return fn({ seconds: this.runningSeconds() });
-      if (r === 'late') throw new ActionError('js_busy', `JavaScript from an earlier browser_run_code call is still running (${this.runningSeconds()} s).`,
+      if (!r && opts.readOnly) return fn({ seconds: this.runningSeconds() });
+      if (!r) throw new ActionError('js_busy', `JavaScript from an earlier browser_run_code call is still running (${this.runningSeconds()} s).`,
         'Call again after that call returns, or stop it with browser_run_code {reset:true} (this clears its variables).');
       ran = true;
       return fn();
