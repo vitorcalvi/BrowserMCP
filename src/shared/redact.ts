@@ -11,8 +11,10 @@ export const REDACTED = '[redacted secret]';
  * JSON-escaped inside a serialized envelope.
  */
 function forms(secret: string): string[] {
-  const url = encodeURIComponent(secret);
-  const base = [secret, url, url.replace(/%20/g, '+')];
+  // In Unicode mode only unpaired surrogates match. Browsers replace them before URL encoding.
+  const url = encodeURIComponent(secret.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'));
+  const form = new URLSearchParams([['', secret]]).toString().slice(1);
+  const base = [secret, url, url.replace(/%20/g, '+'), form];
   return [...new Set(base.flatMap((v) => [v, JSON.stringify(v).slice(1, -1)]))];
 }
 
@@ -20,12 +22,16 @@ function forms(secret: string): string[] {
  * One pass, and markers are left alone: a marker written by an earlier pass (text filtered twice on its way out) is
  * never matched again, so a secret "secret" stays one marker.
  */
-export function redactText(text: string, secrets: Iterable<string>): string {
+function redactor(secrets: Iterable<string>, present: (s: string) => boolean) {
   // Longest first: a secret that contains another is replaced whole.
-  const all = [...new Set([...secrets].filter((s) => s.length >= 4).flatMap(forms))].filter((s) => text.includes(s)).sort((a, b) => b.length - a.length);
-  if (!all.length) return text;
+  const all = [...new Set([...secrets].filter((s) => s.length >= 4).flatMap(forms))].filter(present).sort((a, b) => b.length - a.length);
+  if (!all.length) return undefined;
   const pattern = new RegExp(all.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
-  return text.split(REDACTED).map((part) => part.replace(pattern, () => REDACTED)).join(REDACTED);
+  return (value: string) => value.split(REDACTED).map((part) => part.replace(pattern, () => REDACTED)).join(REDACTED);
+}
+
+export function redactText(text: string, secrets: Iterable<string>): string {
+  return redactor(secrets, s => text.includes(s))?.(text) ?? text;
 }
 
 /**
@@ -57,6 +63,9 @@ export function redactValue<T>(value: T, secrets: Iterable<string>): T {
   if (!list.length || value === undefined) return value;
   if (typeof value === 'string') return redactText(value, list) as T;
   const json = JSON.stringify(value);
-  const out = redactText(json, list);
+  // Match decoded strings (including keys) without replacing numbers or JSON syntax.
+  const mask = redactor(list, s => json.includes(JSON.stringify(s).slice(1, -1)));
+  if (!mask) return value;
+  const out = json.replace(/"(?:[^"\\]|\\.)*"/g, token => JSON.stringify(mask(JSON.parse(token))));
   return out === json ? value : JSON.parse(out) as T;
 }

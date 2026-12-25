@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- fix: a page with unsaved changes no longer blocks its tab. Chrome's "Leave site?" prompt held up close, `goto`, reload, back and forward in tabs the agent opened; the page's `beforeunload` handlers are now removed right before those actions, and a prompt that still opens is accepted. Tabs the user opened keep the prompt. A tab is reported closed only once Chrome has removed it (`tab_close_failed`, or `close_failed` in `user.close`, when it stays) (#26)
+- fix: `goBack` and `goForward` move exactly one history entry. Chrome skipped pages nobody had clicked on, so going back after two `goto`s failed or went too far
+- fix: `goto` a URL that redirects back to the current page returns when it has loaded (about 15 ms) instead of waiting the full 15 s
+- perf: reload, back and forward wait on browser events instead of polling: about 11 ms instead of 109 ms on a local page
+- feat: BrowserMCP can be embedded in another app (#5). `@jackwener/browsermcp/cli` and `/package.json` can be resolved; `stdio` registers the browser connection at startup when it is missing or names a launcher that is gone (a working one is never touched; `BROWSERMCP_NO_REGISTER=1` turns this off); the launcher remembers that it was set up from Electron; without a host, `browser_docs {topic:"status"}` returns local diagnostics, and other `host_unavailable` errors carry the extension's `storeUrl`
+- fix: after the host restarts, every call sent before the client was told fails with `session_restarted`; the second of two parallel calls used to run in the new session
+- fix: closing the host waits until its sessions are cleaned up; it could return while they were still open
+- fix: the extension reconnects after a failed handshake, writes its journal in batches without losing entries, and no longer misses the first events of a stream
+- fix: a page script that failed to load is loaded again on the next call instead of failing until the extension restarts; code in frames of other sites runs in the right frame
+- fix: redaction keeps JSON valid and also covers form-encoded secrets; `diff` counts removed text lines; waiting for content no longer takes the browser's error page for a loaded one
+- fix: two calls for the same tab at once share one page object, and a closed tab's page is not kept
+- fix: `goBack` and `goForward` return `null` when there is no history entry, as in Playwright; `content({ includeShadow: true })` and `newPage({ background: false })` fail with `not_supported` instead of being ignored
+- perf: large Native Messaging and socket messages are read in linear time
+- deps: all dependencies updated within their current major versions; `npm audit` reports no known vulnerabilities (was 8)
 - feat: `visible` in `user.tabs()` and in `user.close` conditions: the tab is on screen in some window or split view. `active` names one tab only, so closing with `active: false` could take a tab the user was looking at in another window; the cleanup example uses `visible: false`
 - feat: `user.tabs()` reports `origin`: `agent` for a tab an agent session opened, ended, and could not close; `user` for everything else, tabs handed back included (Kaze GitHub #192). The Chrome extension also reports `pinned` now
 - feat: `user.close([{ tabId, expect: { url, active, pinned, origin } }])` closes a tab only if the conditions still hold right before it closes; `failed` entries carry `code` and `mismatch`. Plain ids work as before. An extension too old to check conditions refuses the call instead of closing

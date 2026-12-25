@@ -13,6 +13,7 @@ export async function watchStream(session: string, source: 'chrome' | 'cdp' | 'c
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 2000) throw fail('invalid_args', 'capacity must be an integer from 1 to 2000');
   if ([...subscriptions.values()].filter(s => s.session === session).length >= 64) throw fail('stream_limit', 'Close unused streams before opening more (64 per session)');
   const buffer = new EventBuffer(capacity);
+  const cursor = buffer.cursor();
   let dispose: () => void;
   if (source === 'extension') {
     dispose = extensionLogs.subscribe(entry => buffer.push(entry));
@@ -45,7 +46,7 @@ export async function watchStream(session: string, source: 'chrome' | 'cdp' | 'c
     try { await ensureAttached(tabId, true); }
     catch (error) { closeStream(session, id); throw error; }
   }
-  return { id, cursor: buffer.cursor() };
+  return { id, cursor };
 }
 export function readStream(session: string, id: string, options: StreamReadOptions = {}): StreamBatch {
   const stream = subscriptions.get(id);

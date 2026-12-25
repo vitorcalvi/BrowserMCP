@@ -13,13 +13,16 @@ import { ENGINE_GLOBAL, PAGE_GLOBAL, installEngineJs, pageCallJs, unwrapPageResu
 /** The bundled page module (extension/dist/page.js), read once from the extension package. */
 let pageModule: Promise<string> | null = null;
 function pageModuleSource(): Promise<string> {
-  pageModule ??= fetch(chrome.runtime.getURL('page.js')).then((r) => r.text());
+  pageModule ??= fetch(chrome.runtime.getURL('page.js')).then((r) => r.text()).catch(err => {
+    pageModule = null;
+    throw err;
+  });
   return pageModule;
 }
 const READY = `(globalThis.${ENGINE_GLOBAL} && globalThis.${PAGE_GLOBAL})`;
 
 const WORLD_NAME = 'browsermcp-engine';
-const contexts = new Map<string, number>(); // `${tabId}:${frameId}` → engine-world executionContextId
+const contexts = new Map<string, Promise<number>>(); // `${tabId}:${frameId}` → engine-world executionContextId
 /** Default (main-world) execution contexts of in-process child frames, reported by Runtime on the root session. */
 const mainContexts = new Map<string, number>();
 
@@ -55,13 +58,22 @@ async function mainFrameId(tabId: number): Promise<string> {
 async function ensureContext(tabId: number, aggressive: boolean): Promise<number> {
   await executor.ensureAttached(tabId, aggressive);
   const frameId = await mainFrameId(tabId);
-  const k = key(tabId, frameId);
+  return installedContext(key(tabId, frameId), async () => {
+    const { executionContextId } = await executor.sendDebuggerCommand({ tabId }, 'Page.createIsolatedWorld', { frameId, worldName: WORLD_NAME, grantUniveralAccess: true }) as { executionContextId: number };
+    await evaluateIn(tabId, executionContextId, installEngineJs(INJECTED_SOURCE, await pageModuleSource()), 15_000);
+    return executionContextId;
+  });
+}
+
+function installedContext(k: string, install: () => Promise<number>): Promise<number> {
   const cached = contexts.get(k);
-  if (cached !== undefined) return cached;
-  const { executionContextId } = await executor.sendDebuggerCommand({ tabId }, 'Page.createIsolatedWorld', { frameId, worldName: WORLD_NAME, grantUniveralAccess: true }) as { executionContextId: number };
-  contexts.set(k, executionContextId);
-  await evaluateIn(tabId, executionContextId, installEngineJs(INJECTED_SOURCE, await pageModuleSource()), 15_000);
-  return executionContextId;
+  if (cached) return cached;
+  const pending = install().catch(err => {
+    if (contexts.get(k) === pending) contexts.delete(k);
+    throw err;
+  });
+  contexts.set(k, pending);
+  return pending;
 }
 
 async function evaluateIn(tabId: number, contextId: number, expression: string, timeoutMs?: number, byValue = true): Promise<unknown> {
@@ -88,13 +100,11 @@ export async function frameCall(tabId: number, frameId: string, method: string, 
 }
 
 async function ensureFrameContext(tabId: number, frameId: string, aggressive: boolean): Promise<number> {
-  const k = key(tabId, frameId);
-  const cached = contexts.get(k);
-  if (cached !== undefined) return cached;
-  const { executionContextId } = await frameCall(tabId, frameId, 'Page.createIsolatedWorld', { frameId, worldName: WORLD_NAME, grantUniveralAccess: true }, aggressive) as { executionContextId: number };
-  contexts.set(k, executionContextId);
-  await evaluateInFrameCtx(tabId, frameId, executionContextId, installEngineJs(INJECTED_SOURCE, await pageModuleSource()), aggressive, 15_000);
-  return executionContextId;
+  return installedContext(key(tabId, frameId), async () => {
+    const { executionContextId } = await frameCall(tabId, frameId, 'Page.createIsolatedWorld', { frameId, worldName: WORLD_NAME, grantUniveralAccess: true }, aggressive) as { executionContextId: number };
+    await evaluateInFrameCtx(tabId, frameId, executionContextId, installEngineJs(INJECTED_SOURCE, await pageModuleSource()), aggressive, 15_000);
+    return executionContextId;
+  });
 }
 
 async function evaluateInFrameCtx(tabId: number, frameId: string, contextId: number, expression: string, aggressive: boolean, timeoutMs?: number, byValue = true): Promise<unknown> {
@@ -135,17 +145,22 @@ export async function evaluateMain(tabId: number, frameId: string | null, expres
   await executor.ensureAttached(tabId, aggressive);
   if (frameId === null) return executor.evaluate(tabId, expression, aggressive, timeoutMs);
   const k = key(tabId, frameId);
-  let host = frameHosts.get(k);
-  // only a positive answer is cached: an OOPIF may auto-attach a moment after its frame appears, so 'root' is re-checked each time
-  if (!host) { host = (await executor.hasFrameTarget(tabId, frameId, aggressive)) ? 'target' : 'root'; if (host === 'target') frameHosts.set(k, host); }
+  let ctx = mainContexts.get(k);
+  const target = ctx === undefined && await executor.hasFrameTarget(tabId, frameId, aggressive);
   const params: Record<string, unknown> = { expression, returnByValue: true, awaitPromise: true };
-  if (host === 'root') {
-    let ctx = mainContexts.get(k);
-    if (ctx === undefined) { await executor.sendDebuggerCommand({ tabId }, 'Runtime.enable').catch(() => {}); await new Promise((r) => setTimeout(r, 50)); ctx = mainContexts.get(k); }
+  if (!target) {
+    if (ctx === undefined) {
+      await executor.sendDebuggerCommand({ tabId }, 'Runtime.enable').catch(() => {});
+      ctx = mainContexts.get(k);
+      if (ctx === undefined) { await new Promise((r) => setTimeout(r, 50)); ctx = mainContexts.get(k); }
+    }
     if (ctx === undefined) throw Object.assign(new Error(`no execution context for frame ${frameId}`), { code: 'frame_unreachable', hint: 'The frame may still be loading; observe and retry.' });
     params.contextId = ctx;
   }
-  const r = await frameCall(tabId, frameId, 'Runtime.evaluate', params, aggressive, timeoutMs) as { result?: { value?: unknown }; exceptionDetails?: { exception?: { description?: string }; text?: string } };
+  // Context ids are session-local. Dispatch on the session selected above.
+  const r = await (target
+    ? executor.sendCommandInFrameTarget(tabId, frameId, 'Runtime.evaluate', params, aggressive, timeoutMs)
+    : executor.sendDebuggerCommand({ tabId }, 'Runtime.evaluate', params, timeoutMs)) as { result?: { value?: unknown }; exceptionDetails?: { exception?: { description?: string }; text?: string } };
   if (r.exceptionDetails) {
     const msg = r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'evaluate failed';
     if (/Cannot find context|context with specified id|Execution context was destroyed/i.test(msg)) { mainContexts.delete(k); throw Object.assign(new Error(msg), { code: 'frame_unreachable', hint: 'The frame navigated; retry.' }); }

@@ -29,31 +29,33 @@ type JournalEntry =
 
 type JournalMap = Record<string, JournalEntry>;
 
-let cache: JournalMap | null = null;
+let cache: Promise<JournalMap> | null = null;
+let pendingWrite: Promise<void> | null = null;
 let writeQueue: Promise<void> = Promise.resolve();
 const inFlight = new Map<string, Promise<Result>>();
 
 async function load(): Promise<JournalMap> {
-  if (cache) return cache;
   try {
     const stored = await chrome.storage.session.get(JOURNAL_KEY);
-    cache = (stored?.[JOURNAL_KEY] as JournalMap | undefined) ?? {};
+    return (stored?.[JOURNAL_KEY] as JournalMap | undefined) ?? {};
   } catch {
-    cache = {};
+    return {};
   }
-  return cache;
 }
 
-function persist(): Promise<void> {
-  const snapshot = cache ? { ...cache } : null;
-  if (!snapshot) return Promise.resolve();
+function persist(journal: JournalMap): Promise<void> {
+  // Share a write until its snapshot is taken. Later mutations need a new write.
+  if (pendingWrite) return pendingWrite;
   writeQueue = writeQueue.then(async () => {
+    pendingWrite = null;
+    const snapshot = { ...journal };
     try {
       await chrome.storage.session.set({ [JOURNAL_KEY]: snapshot });
     } catch {
       // Storage unavailable — journal stays in-memory for this worker's lifetime.
     }
   });
+  pendingWrite = writeQueue;
   return writeQueue;
 }
 
@@ -66,7 +68,8 @@ function trim(journal: JournalMap): void {
 
 function resultByteLength(result: Result): number {
   try {
-    return JSON.stringify(result).length;
+    const json = JSON.stringify(result);
+    return json.length > JOURNAL_RESULT_MAX_BYTES ? json.length : new TextEncoder().encode(json).length;
   } catch {
     return Number.POSITIVE_INFINITY;
   }
@@ -93,7 +96,7 @@ export async function executeWithJournal(
   // arriving in the same tick attaches here instead of racing past the
   // journal check and misreading our own 'started' marker as a lost command.
   const run = (async (): Promise<Result> => {
-    const journal = await load();
+    const journal = await (cache ??= load());
     const entry = journal[id];
     if (entry?.status === 'done') {
       if (entry.result) return entry.result;
@@ -117,7 +120,7 @@ export async function executeWithJournal(
 
     journal[id] = { status: 'started', ts: Date.now() };
     trim(journal);
-    await persist();
+    await persist(journal);
     let result: Result;
     try {
       result = await execute(cmd);
@@ -127,7 +130,7 @@ export async function executeWithJournal(
     journal[id] = resultByteLength(result) <= JOURNAL_RESULT_MAX_BYTES
       ? { status: 'done', ts: Date.now(), result }
       : { status: 'done', ts: Date.now() };
-    await persist();
+    await persist(journal);
     return result;
   })();
 
@@ -142,6 +145,7 @@ export async function executeWithJournal(
 export const __test__ = {
   reset(): void {
     cache = null;
+    pendingWrite = null;
     inFlight.clear();
     writeQueue = Promise.resolve();
   },

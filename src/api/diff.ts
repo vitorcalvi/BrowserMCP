@@ -24,6 +24,7 @@ export function ariaDiff(prev: string, next: string): AriaDiff {
   }
   const gone = [...a.m.keys()].filter((k) => !b.m.has(k));
   for (const [line, n] of a.texts) removed += Math.max(0, n - (b.texts.get(line) ?? 0));
+  if (removed) out.push(`${removed} text line${removed === 1 ? '' : 's'} removed`);
   removed += gone.length;
   if (gone.length) {
     // summarize removed refs as ranges: e12–e15, e20

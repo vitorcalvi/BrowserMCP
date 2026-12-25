@@ -46,9 +46,8 @@ export class NativeHost {
       this.port = null;
       this.status = 'disconnected';
       const lived = Date.now() - openedAt;
-      this.attempt++; // any disconnect without a host frame in between counts as a failure (reset happens on messages)
-      if (this.attempt <= 1 || this.attempt % 10 === 0) console.warn(`[browsermcp] native host disconnected after ${lived}ms (attempt ${this.attempt})`, err ?? '');
       this.scheduleReconnect();
+      if (this.attempt <= 1 || this.attempt % 10 === 0) console.warn(`[browsermcp] native host disconnected after ${lived}ms (attempt ${this.attempt})`, err ?? '');
     });
     this.status = 'connected';
     const features: BrowserFeature[] = ['chrome-api', 'streams', 'extension-logs', 'page-evaluate', 'frame-evaluate', 'frames', 'dialogs', 'console', 'downloads', 'visibility', 'webmcp'];
@@ -58,15 +57,26 @@ export class NativeHost {
       const browserId = typeof stored.browsermcpBrowserId === 'string' ? stored.browsermcpBrowserId : crypto.randomUUID();
       if (browserId !== stored.browsermcpBrowserId) await chrome.storage.local.set({ browsermcpBrowserId: browserId });
       if (this.port === port) this.send({ type: 'hello', browserId, extensionVersion: chrome.runtime.getManifest().version, protocolRevision: PROTOCOL_REVISION, features });
-    }).catch(error => { this.lastError = String(error); port.disconnect(); });
+    }).catch(error => {
+      if (this.port !== port) return;
+      this.lastError = String(error);
+      // Local disconnect does not fire onDisconnect on this end.
+      this.port = null;
+      this.status = 'disconnected';
+      port.disconnect();
+      this.scheduleReconnect();
+    });
     return true;
   }
 
   private scheduleReconnect(): void {
     if (this.timer) return;
     // 1s, 2s, 4s … 30s; after that only the 30s alarm keeps trying (survives SW restarts)
-    const delay = Math.min(30_000, 1000 * 2 ** Math.min(this.attempt, 5));
-    if (this.attempt < 6) this.timer = setTimeout(() => { this.timer = null; this.connect(); }, delay);
+    this.attempt++;
+    if (this.attempt <= 6) {
+      const delay = Math.min(30_000, 1000 * 2 ** (this.attempt - 1));
+      this.timer = setTimeout(() => { this.timer = null; this.connect(); }, delay);
+    }
     chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
   }
 

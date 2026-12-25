@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BROWSERMCP_DIR } from '../lib/paths.js';
 
-type Installation = { node: string; entry: string };
+type Installation = { node: string; entry: string; electronRunAsNode?: true };
 export const LAUNCHER_PATH = path.join(BROWSERMCP_DIR, 'bin', `browsermcp-launcher${process.platform === 'win32' ? '.cmd' : ''}`);
 const INSTALLATION_FILE = path.join(BROWSERMCP_DIR, 'installation.json');
 
@@ -17,11 +17,12 @@ function stablePath(file: string): string {
   return file;
 }
 
-function renderLauncher({ node, entry }: Installation): string {
+function renderLauncher({ node, entry, electronRunAsNode }: Installation): string {
   if (process.platform === 'win32') {
     const quote = (value: string): string => `"${value.replaceAll('%', '%%')}"`;
     // Chrome supplies its extension origin (and sometimes a window handle), not a mode.
     return ['@echo off', 'setlocal DisableDelayedExpansion',
+      ...(electronRunAsNode ? ['set ELECTRON_RUN_AS_NODE=1'] : []),
       `if not exist ${quote(node)} (`, '  echo [browsermcp] Node runtime missing. Reinstall Node and run browsermcp setup. 1>&2', '  exit /b 1', ')',
       `if not exist ${quote(entry)} (`, '  echo [browsermcp] Program entry missing. Reinstall browsermcp and run browsermcp setup. 1>&2', '  exit /b 1', ')',
       'if "%~1"=="stdio" goto stdio',
@@ -30,7 +31,7 @@ function renderLauncher({ node, entry }: Installation): string {
   }
   const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
   return `#!/bin/sh
-node=${quote(node)}
+${electronRunAsNode ? 'export ELECTRON_RUN_AS_NODE=1\n' : ''}node=${quote(node)}
 entry=${quote(entry)}
 if [ ! -x "$node" ]; then
   printf '%s\\n' "[browsermcp] Node runtime missing or not executable: $node. Reinstall Node and run browsermcp setup." >&2
@@ -53,7 +54,11 @@ function readableFile(file: string, executable = false): void {
 }
 
 export function writeLauncher(main: string): string {
-  const installation = { node: stablePath(process.execPath), entry: stablePath(main) };
+  const installation: Installation = {
+    node: stablePath(process.execPath),
+    entry: stablePath(main),
+    ...(process.versions.electron ? { electronRunAsNode: true } : {}),
+  };
   readableFile(installation.node, true);
   readableFile(installation.entry);
   fs.mkdirSync(path.dirname(LAUNCHER_PATH), { recursive: true });
@@ -74,6 +79,7 @@ export function inspectLaunch(): LaunchHealth {
   let installation: Installation;
   try {
     installation = JSON.parse(fs.readFileSync(INSTALLATION_FILE, 'utf8')) as Installation;
+    if (installation.electronRunAsNode !== undefined && installation.electronRunAsNode !== true) throw new Error('invalid Electron flag');
     if (typeof installation.node !== 'string' || !path.isAbsolute(installation.node) || typeof installation.entry !== 'string' || !path.isAbsolute(installation.entry)) throw new Error('invalid paths');
   } catch {
     result.errors.push(`Installation record missing or invalid: ${INSTALLATION_FILE}`);

@@ -131,8 +131,8 @@ async function handleCommand(cmd: Command): Promise<Result> {
       case 'history': {
         const tabId = await sessions.resolveTab(s, cmd.page);
         const op = cmd.historyOp ?? 'reload';
-        const t = await withUnload(tabId, s.leases.get(tabId)?.origin === 'agent', () =>
-          waitForLoad(tabId, 15_000, complete, () => op === 'reload' ? chrome.tabs.reload(tabId) : stepHistory(tabId, op)));
+        const t = await withUnload(tabId, s.leases.get(tabId)?.origin === 'agent', async () =>
+          waitForLoad(tabId, 15_000, complete, op === 'reload' ? () => chrome.tabs.reload(tabId) : await historyStep(tabId, op)));
         const lease = s.leases.get(tabId); if (lease) { lease.url = t.url; lease.title = t.title; }
         return pageScoped(cmd.id, tabId, { op, url: t.url, title: t.title, timedOut: !complete(t) });
       }
@@ -150,14 +150,12 @@ async function handleCommand(cmd: Command): Promise<Result> {
  * One entry back or forward, like Playwright. chrome.tabs.goBack skips every page the user never interacted with, so
  * after two gotos it went too far back or found nothing.
  */
-async function stepHistory(tabId: number, op: 'back' | 'forward'): Promise<void> {
+async function historyStep(tabId: number, op: 'back' | 'forward'): Promise<() => Promise<unknown>> {
   await executor.ensureAttached(tabId);
   const { currentIndex, entries } = await executor.sendDebuggerCommand<{ currentIndex: number; entries: { id: number; url: string }[] }>({ tabId }, 'Page.getNavigationHistory');
-  const index = currentIndex + (op === 'back' ? -1 : 1);
-  const entry = entries[index];
-  // Agent tabs are born blank: that first entry is ours, not a page to return to.
-  if (!entry || (index === 0 && entry.url === 'about:blank')) throw new Error(`There is no page to go ${op} to in this tab's history.`);
-  await executor.sendDebuggerCommand({ tabId }, 'Page.navigateToHistoryEntry', { entryId: entry.id });
+  const entry = entries[currentIndex + (op === 'back' ? -1 : 1)];
+  if (!entry) throw new Error(`There is no page to go ${op} to in this tab's history.`);
+  return () => executor.sendDebuggerCommand({ tabId }, 'Page.navigateToHistoryEntry', { entryId: entry.id });
 }
 
 const complete = (tab: chrome.tabs.Tab) => tab.status === 'complete' && Boolean(tab.url) && !tab.pendingUrl;
@@ -247,13 +245,18 @@ async function handleNavigate(cmd: Command, s: Session): Promise<Result> {
   const beforeNorm = normalizeUrl(before.url);
   let navError: string | null = null;
   const onErr = (d: chrome.webNavigation.WebNavigationFramedErrorCallbackDetails) => { if (d.tabId === tabId && d.frameId === 0) navError = d.error; };
-  const ready = (tab: chrome.tabs.Tab) => complete(tab) && normalizeUrl(tab.url) !== beforeNorm;
+  // A redirect can lead back to the page we came from, so a new document counts as well as a new URL.
+  let committed = false;
+  const onCommit = (d: { tabId: number; frameId: number }) => { if (d.tabId === tabId && d.frameId === 0) committed = true; };
+  const ready = (tab: chrome.tabs.Tab) => complete(tab) && (committed || normalizeUrl(tab.url) !== beforeNorm);
   const after = await withUnload(tabId, s.leases.get(tabId)?.origin === 'agent', async () => {
     chrome.webNavigation.onErrorOccurred.addListener(onErr);
+    chrome.webNavigation.onCommitted.addListener(onCommit);
     try {
       return await waitForLoad(tabId, 15_000, ready, () => chrome.tabs.update(tabId, { url: target }));
     } finally {
       chrome.webNavigation.onErrorOccurred.removeListener(onErr);
+      chrome.webNavigation.onCommitted.removeListener(onCommit);
     }
   });
   const timedOut = !ready(after);

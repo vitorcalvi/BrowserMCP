@@ -18,17 +18,31 @@ export function encodeFrame(message: unknown): Buffer {
 
 /** Incremental decoder: feed chunks, get complete messages. */
 export class FrameDecoder {
-  private buf: Buffer = Buffer.alloc(0);
+  private readonly header = Buffer.alloc(4);
+  private headerBytes = 0;
+  private readonly parts: Buffer[] = [];
+  private remaining = 0;
   onBadFrame: ((err: Error, preview: string) => void) | null = null;
   push(chunk: Buffer): unknown[] {
-    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
     const out: unknown[] = [];
-    for (;;) {
-      if (this.buf.length < 4) break;
-      const len = this.buf.readUInt32LE(0);
-      if (this.buf.length < 4 + len) break;
-      const body = this.buf.subarray(4, 4 + len).toString('utf8');
-      this.buf = this.buf.subarray(4 + len);
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.headerBytes < 4) {
+        const copied = chunk.copy(this.header, this.headerBytes, offset);
+        offset += copied;
+        this.headerBytes += copied;
+        if (this.headerBytes < 4) break;
+        this.remaining = this.header.readUInt32LE(0);
+      }
+      const size = Math.min(this.remaining, chunk.length - offset);
+      const part = chunk.subarray(offset, offset + size);
+      offset += size;
+      this.remaining -= size;
+      this.parts.push(part);
+      if (this.remaining > 0) break;
+      const body = (this.parts.length === 1 ? part : Buffer.concat(this.parts)).toString('utf8');
+      this.parts.length = 0;
+      this.headerBytes = 0;
       try { out.push(JSON.parse(body)); } catch (err) { this.onBadFrame?.(err as Error, body.slice(0, 200)); }
     }
     return out;
@@ -58,6 +72,7 @@ export class NativeChannel extends EventEmitter<NativeChannelEvents> {
     const failed = (err: Error) => { this.close(); this.emit('error', err); };
     input.on('error', failed);
     output.on('error', failed);
+    output.on('close', () => this.close());
   }
   send(message: unknown): void {
     if (this.closed) throw new Error('native channel closed');

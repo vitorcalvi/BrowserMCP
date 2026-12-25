@@ -104,8 +104,9 @@ describe('stdio launcher when Chrome starts later', () => {
     publish(activeHost);
     // Discovery may reconnect but must not consume the session-loss notice.
     await client.listTools();
-    const restarted = await client.callTool({ name: 'browser_run_code', arguments: { code: 'let replayed = true' } });
-    expect(restarted.content).toMatchObject([{ type: 'text', text: expect.stringContaining('session_restarted') }]);
+    // Calls sent together are all refused: none of them knew about the new session.
+    const restarted = await Promise.all([1, 2].map(() => client.callTool({ name: 'browser_run_code', arguments: { code: 'var replayed = true' } })));
+    for (const result of restarted) expect(result.content).toMatchObject([{ type: 'text', text: expect.stringContaining('session_restarted') }]);
     const fresh = await client.callTool({ name: 'browser_run_code', arguments: { code: '[typeof oldBinding, typeof replayed]' } });
     expect(fresh.content).toMatchObject([{ type: 'text', text: expect.stringContaining('["undefined","undefined"]') }]);
     const interrupted = client.callTool({ name: 'browser_run_code', arguments: { code: 'await new Promise(() => {})' } });

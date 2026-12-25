@@ -43,6 +43,16 @@ Setup records the Node executable and package entry in `~/.browsermcp/installati
 
 For Homebrew installations, setup uses the corresponding formula's stable `opt` path when it resolves to the current file. This applies to both Node and the package entry. Other installations use their current absolute paths. The launcher does not search version managers, download Node, or fetch an npm package on startup.
 
+## Embedding BrowserMCP
+
+Use a release that exports `@jackwener/browsermcp/cli` and `@jackwener/browsermcp/package.json`. Resolve both with `require.resolve`. Pass the CLI path and `stdio` to Node and read package metadata from the second path. With Electron, set `ELECTRON_RUN_AS_NODE=1` for the child. The generated launcher remembers this setting.
+
+At startup, stdio registers missing Native Messaging manifests and repairs paths to missing launchers. It preserves working launchers and logs failures to stderr. Set `BROWSERMCP_NO_REGISTER=1` to disable automatic registration.
+
+While the host is offline, call `browser_docs` with `{"topic":"status"}`. The JSON text contains `ok: false`, `error.code: "host_unavailable"`, and local diagnostics including `status.extension.storeUrl`. Other host-unavailable tool errors include `error.storeUrl`.
+
+The host compares the protocol revision in the extension's `hello` with its own. Check `extension.protocolMatches` and `extension.protocolWarning` in live status. A missing or different revision blocks browser commands except `ping`. Update the host and extension together.
+
 ## OpenCode
 
 Run `browsermcp setup --clients opencode`. Setup adds a local MCP server to your global OpenCode config (`~/.config/opencode/opencode.json`, or `opencode.jsonc` if that is your existing file). It updates the `browsermcp` entry while preserving comments outside that entry and other settings. Restart OpenCode, then use `opencode mcp list` to check the connection. The launcher path is absolute, so OpenCode does not need your terminal's npm `PATH`.
