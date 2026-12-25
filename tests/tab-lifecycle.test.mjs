@@ -6,10 +6,11 @@ vi.mock('../extension/src/cdp.js', () => ({ ensureAttached: vi.fn(async () => {}
 const event = () => ({ addListener: vi.fn(), removeListener: vi.fn() });
 
 function chromeMock() {
+  const closed = new Set();
   const tabs = {
     onRemoved: event(), onActivated: event(), onUpdated: event(),
-    get: vi.fn(async (tabId) => ({ id: tabId, url: 'https://example.com/', windowId: 1 })),
-    remove: vi.fn(async (_tabId) => {}),
+    get: vi.fn(async (tabId) => { if (closed.has(tabId)) throw new Error(`No tab with id: ${tabId}`); return { id: tabId, url: 'https://example.com/', windowId: 1 }; }),
+    remove: vi.fn(async (tabId) => { closed.add(tabId); }),
     ungroup: vi.fn(async (_tabId) => {}),
     update: vi.fn(async (_tabId, _change) => {}),
     query: vi.fn(async () => []),

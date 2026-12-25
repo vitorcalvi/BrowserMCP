@@ -1,3 +1,4 @@
+import { withUnload } from './beforeunload';
 import { routeFrames } from './frames';
 import { frameSteps } from '../../src/shared/engine';
 /**
@@ -130,13 +131,13 @@ async function handleCommand(cmd: Command): Promise<Result> {
       case 'history': {
         const tabId = await sessions.resolveTab(s, cmd.page);
         const op = cmd.historyOp ?? 'reload';
-        // fire, do not await: with a debugger attached the reload/goBack promise can resolve only after the navigation, or never
-        const trigger = op === 'reload' ? chrome.tabs.reload(tabId) : op === 'back' ? chrome.tabs.goBack(tabId) : chrome.tabs.goForward(tabId);
-        trigger.catch((e) => console.warn(`[browsermcp] ${op} trigger: ${e instanceof Error ? e.message : String(e)}`));
-        await Promise.race([trigger, new Promise((r) => setTimeout(r, 300))]); // let the navigation start before polling status
-        const t = await waitForLoad(tabId, 15_000);
+        const t = await withUnload(tabId, s.leases.get(tabId)?.origin === 'agent', () =>
+          // With no history entry Chrome rejects; like Playwright, stay on the page instead of failing.
+          waitForLoad(tabId, 15_000, complete, () =>
+            (op === 'reload' ? chrome.tabs.reload(tabId) : op === 'back' ? chrome.tabs.goBack(tabId) : chrome.tabs.goForward(tabId))
+              .catch((e) => console.warn(`[browsermcp] ${op} trigger: ${e instanceof Error ? e.message : String(e)}`))));
         const lease = s.leases.get(tabId); if (lease) { lease.url = t.url; lease.title = t.title; }
-        return pageScoped(cmd.id, tabId, { op, url: t.url, title: t.title, timedOut: t.status !== 'complete' });
+        return pageScoped(cmd.id, tabId, { op, url: t.url, title: t.title, timedOut: !complete(t) });
       }
       case 'visibility': { if (typeof cmd.visible === 'boolean') await sessions.setVisibility(s, cmd.visible); return { id: cmd.id, ok: true, data: { visible: s.visible } }; }
       default: return { id: cmd.id, ok: false, error: `Unknown action: ${String(cmd.action)}`, errorCode: 'unknown_action' };
@@ -148,28 +149,40 @@ async function handleCommand(cmd: Command): Promise<Result> {
   }
 }
 
-/** Resolve when the tab reports status complete (or the timeout elapses); returns the latest tab. */
-async function waitForLoad(tabId: number, timeoutMs: number): Promise<chrome.tabs.Tab> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const t = await chrome.tabs.get(tabId);
-    if (t.status === 'complete' && t.url) return t;
-    if (Date.now() > deadline) return t;
-    await new Promise((r) => setTimeout(r, 100));
+const complete = (tab: chrome.tabs.Tab) => tab.status === 'complete' && Boolean(tab.url) && !tab.pendingUrl;
+
+// Watch before triggering: a fast load can finish before the Chrome promise resolves,
+// and a debugger can keep that promise pending even after the load event.
+async function waitForLoad(tabId: number, timeoutMs: number, ready = complete, start?: () => Promise<unknown>): Promise<chrome.tabs.Tab> {
+  let updated!: (id: number, info: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void;
+  let removed!: (id: number) => void;
+  let timer!: ReturnType<typeof setTimeout>;
+  try {
+    return await new Promise<chrome.tabs.Tab>((resolve, reject) => {
+      updated = (id, info, tab) => {
+        if (id === tabId && (info.status || info.url) && ready(tab)) resolve(tab);
+      };
+      removed = id => { if (id === tabId) reject(new Error(`Tab ${id} no longer exists: it closed during navigation`)); };
+      chrome.tabs.onUpdated.addListener(updated);
+      chrome.tabs.onRemoved.addListener(removed);
+      timer = setTimeout(() => resolve(chrome.tabs.get(tabId)), timeoutMs);
+      const check = async () => {
+        if (start) await start();
+        const tab = await chrome.tabs.get(tabId);
+        if (ready(tab)) resolve(tab);
+      };
+      void check().catch(reject);
+    });
+  } finally {
+    clearTimeout(timer);
+    chrome.tabs.onUpdated.removeListener(updated);
+    chrome.tabs.onRemoved.removeListener(removed);
   }
 }
-/**
- * A tab can be acted on as soon as it has a committed document (non-empty url) — even while still 'loading'
- * (long-polling pages never reach 'complete'). Only a tab with no document at all is waited for, briefly, then fails fast.
- */
+
 async function ensureLoaded(tabId: number): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  for (;;) {
-    const t = await chrome.tabs.get(tabId);
-    if (t.url) return;
-    if (Date.now() > deadline) throw new SessionError('page_not_loaded', `tab ${tabId} has no committed document (status ${t.status}, pending ${t.pendingUrl ?? 'none'})`, 'The navigation did not commit (blocked, offline, or cancelled). Navigate to a reachable http(s) URL first.');
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  const t = await waitForLoad(tabId, 5_000, tab => Boolean(tab.url));
+  if (!t.url) throw new SessionError('page_not_loaded', `tab ${tabId} has no committed document (status ${t.status}, pending ${t.pendingUrl ?? 'none'})`, 'The navigation did not commit (blocked, offline, or cancelled). Navigate to a reachable http(s) URL first.');
 }
 
 async function handleExec(cmd: Command, s: Session): Promise<Result> {
@@ -210,35 +223,29 @@ function notLoaded(id: string, target: string, detail: string): Result {
 async function handleNavigate(cmd: Command, s: Session): Promise<Result> {
   if (!cmd.url) return { id: cmd.id, ok: false, error: 'Missing url' };
   if (!isSafeNavigationUrl(cmd.url)) return { id: cmd.id, ok: false, error: 'Blocked URL scheme — only http:// and https:// are allowed', errorCode: 'invalid_url' };
-  const hadTab = s.preferredTabId !== null || Boolean(cmd.page);
   const tabId = await sessions.resolveTab(s, cmd.page);
   const before = await chrome.tabs.get(tabId);
   const target = cmd.url;
   if (normalizeUrl(before.url) === normalizeUrl(target) || (before.pendingUrl && normalizeUrl(before.pendingUrl) === normalizeUrl(target))) {
-    // already there, or just created for this URL (createTab already waited for the load once)
-    const t = hadTab ? await waitForLoad(tabId, 15_000) : before;
+    const t = complete(before) ? before : await waitForLoad(tabId, 15_000);
     if (!t.url) return notLoaded(cmd.id, target, `did not commit (status ${t.status})`);
     const errDoc = await isErrorDocument(tabId);
     if (errDoc) return notLoaded(cmd.id, target, `the browser shows its error page (${errDoc})`);
-    return pageScoped(cmd.id, tabId, { title: t.title, url: t.url, timedOut: t.status !== 'complete' });
+    return pageScoped(cmd.id, tabId, { title: t.title, url: t.url, timedOut: !complete(t) });
   }
   const beforeNorm = normalizeUrl(before.url);
   let navError: string | null = null;
   const onErr = (d: chrome.webNavigation.WebNavigationFramedErrorCallbackDetails) => { if (d.tabId === tabId && d.frameId === 0) navError = d.error; };
-  chrome.webNavigation.onErrorOccurred.addListener(onErr);
-  await chrome.tabs.update(tabId, { url: target });
-  let timedOut = false;
-  await new Promise<void>((resolve) => {
-    let done = false;
-    const finish = () => { if (done) return; done = true; chrome.tabs.onUpdated.removeListener(listener); chrome.webNavigation.onErrorOccurred.removeListener(onErr); clearTimeout(timer); clearTimeout(check); resolve(); };
-    const isDone = (url?: string) => normalizeUrl(url) === normalizeUrl(target) || normalizeUrl(url) !== beforeNorm;
-    const listener = (id: number, info: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => { if (id === tabId && info.status === 'complete' && isDone(tab.url ?? info.url)) finish(); };
-    chrome.tabs.onUpdated.addListener(listener);
-    const check = setTimeout(async () => { try { const t = await chrome.tabs.get(tabId); if (t.status === 'complete' && isDone(t.url)) finish(); } catch { finish(); } }, 100);
-    const timer = setTimeout(() => { timedOut = true; finish(); }, 15_000);
+  const ready = (tab: chrome.tabs.Tab) => complete(tab) && normalizeUrl(tab.url) !== beforeNorm;
+  const after = await withUnload(tabId, s.leases.get(tabId)?.origin === 'agent', async () => {
+    chrome.webNavigation.onErrorOccurred.addListener(onErr);
+    try {
+      return await waitForLoad(tabId, 15_000, ready, () => chrome.tabs.update(tabId, { url: target }));
+    } finally {
+      chrome.webNavigation.onErrorOccurred.removeListener(onErr);
+    }
   });
-  chrome.webNavigation.onErrorOccurred.removeListener(onErr);
-  const after = await chrome.tabs.get(tabId);
+  const timedOut = !ready(after);
   if (navError) return notLoaded(cmd.id, target, navError);
   const errDoc = await isErrorDocument(tabId);
   if (errDoc) return notLoaded(cmd.id, target, `the browser shows its error page (${errDoc})`);
