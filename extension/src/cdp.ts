@@ -95,6 +95,17 @@ const networkCaptures = new Map<number, NetworkCaptureState>();
  * read and answer the dialog explicitly (the ChatGPT plugin surfaces dialogs as state).
  */
 export interface PendingDialog { type: 'alert' | 'confirm' | 'prompt' | 'beforeunload'; message: string; defaultPrompt?: string; url?: string; openedAt: number; /** CDP session that reported it (an OOPIF child session); undefined = root */ sessionId?: string }
+const expectedUnloads = new Map<number, Set<symbol>>();
+export function expectUnload(tabId: number): () => void {
+  const token = Symbol();
+  const pending = expectedUnloads.get(tabId) ?? new Set<symbol>();
+  pending.add(token);
+  expectedUnloads.set(tabId, pending);
+  return () => {
+    if (pending.delete(token) && !pending.size) expectedUnloads.delete(tabId);
+  };
+}
+
 const dialogs = new Map<number, PendingDialog>();
 const dialogWaiters = new Map<number, Set<(d: PendingDialog) => void>>();
 
@@ -214,14 +225,10 @@ async function sendDebuggerCommandOnce<T>(target: chrome.debugger.Debuggee, meth
     if (!dialogWaiters.has(tabId)) dialogWaiters.set(tabId, new Set());
     dialogWaiters.get(tabId)!.add(waiter);
   });
-  const commandPromise = (params === undefined
-    ? chrome.debugger.sendCommand(target, method)
-    : chrome.debugger.sendCommand(target, method, params)) as Promise<T>;
-  // If the timeout wins the race, the command promise may still reject much
-  // later (e.g. debugger detach on tab close) — swallow that on a side branch
-  // so it never surfaces as an unhandled rejection in the service worker.
-  commandPromise.catch(() => {});
   try {
+    const commandPromise = (params === undefined
+      ? chrome.debugger.sendCommand(target, method)
+      : chrome.debugger.sendCommand(target, method, params)) as Promise<T>;
     return await Promise.race([
       commandPromise,
       ...(dialogPromise ? [dialogPromise] : []),
@@ -252,37 +259,23 @@ function isDebuggableUrl(url?: string): boolean {
 }
 
 export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {
-  // Verify the tab URL is debuggable before attempting attach
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!isDebuggableUrl(tab.url)) {
-      // Invalidate cache if previously attached
-      attached.delete(tabId);
-      throw new Error(`Cannot debug tab ${tabId}: URL is ${tab.url ?? 'unknown'}`);
-    }
-  } catch (e) {
-    // Re-throw our own error, catch only chrome.tabs.get failures
-    if (e instanceof Error && e.message.startsWith('Cannot debug tab')) throw e;
-    attached.delete(tabId);
-    throw new Error(`Tab ${tabId} no longer exists`);
-  }
-
-  // Attachment is a fact we track, not something to re-verify per command (the ChatGPT plugin does the same): the
-  // `attached` set is kept honest by chrome.debugger.onDetach, and a command that still fails with "not attached"
-  // forgets the tab and retries once (see sendDebuggerCommand). A per-command probe cost a round trip and, worse,
-  // re-attached while a dialog was open — which dropped the session that owned the dialog's pending callback.
+  const closing = detaching.get(tabId);
+  if (closing) await closing;
+  const pending = attaching.get(tabId);
+  if (pending) return pending;
   if (attached.has(tabId)) return;
-  const inFlight = attaching.get(tabId);
-  if (inFlight) { await inFlight; return; }
-  const p = attachNow(tabId, aggressiveRetry).finally(() => { attaching.delete(tabId); });
+  const p = attachNow(tabId, aggressiveRetry).finally(() => attaching.delete(tabId));
   attaching.set(tabId, p);
-  await p;
+  return p;
 }
 
-/** One attach at a time per tab: concurrent commands on a fresh tab share the same attach instead of racing detach/attach. */
 const attaching = new Map<number, Promise<void>>();
+const detaching = new Map<number, Promise<void>>();
 
 async function attachNow(tabId: number, aggressiveRetry: boolean): Promise<void> {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) throw new Error(`Tab ${tabId} no longer exists`);
+  if (!isDebuggableUrl(tab.url)) throw new Error(`Cannot debug tab ${tabId}: URL is ${tab.url}`);
 
   // Retry attach up to 3 times — other extensions (1Password, Playwright MCP Bridge)
   // can temporarily interfere with chrome.debugger. A short delay usually resolves it.
@@ -292,7 +285,7 @@ async function attachNow(tabId: number, aggressiveRetry: boolean): Promise<void>
   const RETRY_DELAY_MS = aggressiveRetry ? 1500 : 500;
   let lastError = '';
 
-  // The forced detach below fires chrome.debugger.onDetach, whose handler wipes
+  // A detach before a retry fires chrome.debugger.onDetach, whose handler wipes
   // this tab's armed network-capture state; detaching also disables the CDP
   // Network domain. Snapshot the capture so we can restore it after a successful
   // re-attach instead of silently dropping in-flight capture — otherwise any
@@ -303,13 +296,16 @@ async function attachNow(tabId: number, aggressiveRetry: boolean): Promise<void>
 
   for (let attempt = 1; attempt <= MAX_ATTACH_RETRIES; attempt++) {
     try {
-      // Force detach first to clear any stale state from other extensions
-      try { await chrome.debugger.detach({ tabId }); } catch { /* ignore */ }
+      if (attempt > 1) {
+        try { await chrome.debugger.detach({ tabId }); } catch { /* no stale attachment */ }
+      }
       await chrome.debugger.attach({ tabId }, '1.3');
       lastError = '';
       break; // Success
     } catch (e: unknown) {
       lastError = e instanceof Error ? e.message : String(e);
+      // Usually our own attachment from before a service worker restart: the next attempt detaches it first, so do not wait.
+      if (attempt === 1 && /already attached/i.test(lastError)) continue;
       if (attempt < MAX_ATTACH_RETRIES) {
         console.warn(`[browsermcp] attach attempt ${attempt}/${MAX_ATTACH_RETRIES} failed: ${lastError}, retrying in ${RETRY_DELAY_MS}ms...`);
         await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
@@ -321,10 +317,7 @@ async function attachNow(tabId: number, aggressiveRetry: boolean): Promise<void>
             break; // Don't retry if URL became un-debuggable
           }
         } catch {
-          // Tab is gone — don't fail early here.
-          // Later retry layers can re-resolve a fresh automation tab/window.
-          lastError = `Tab ${tabId} no longer exists`;
-          // Don't break; fall through to retry
+          throw new Error(`Tab ${tabId} no longer exists`);
         }
       }
     }
@@ -348,37 +341,16 @@ async function attachNow(tabId: number, aggressiveRetry: boolean): Promise<void>
   }
   attached.add(tabId);
 
-  try {
-    await sendDebuggerCommand({ tabId }, 'Runtime.enable');
-  } catch {
-    // Some pages may not need explicit enable
-  }
-  // Page events carry javascriptDialogOpening/Closed (dialog tracking) — must be enabled per attach
-  await sendDebuggerCommand({ tabId }, 'Page.enable').catch(() => {});
-  // Network events tell the post-action settle which requests an action started (see inflight.ts).
-  await sendDebuggerCommand({ tabId }, 'Network.enable').catch(() => {});
-  // out-of-process iframes announce themselves as child sessions from now on (see trackOopifs)
-  await armOopifAutoAttach(tabId);
-  // like the ChatGPT plugin: pages gate on document.hasFocus() even when the tab is not the active one
-  await sendDebuggerCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }, 3_000).catch(() => {});
-
-  // Restore network capture that the re-attach (detach + onDetach) tore down.
-  // The detach always disables the CDP Network domain, so re-enable it and put
-  // the accumulated capture state back unconditionally. Done last (after the
-  // awaits above) so it wins over the onDetach handler's delete, which fires
-  // while those awaits yield to the event loop.
-  if (!preservedNetworkCapture && aggressiveRetry) {
-    // Browser tabs capture requests from attachment onward.
-    try { await sendDebuggerCommand({ tabId }, 'Network.enable'); networkCaptures.set(tabId, { patterns: [], entries: [], requestToIndex: new Map() }); } catch { /* next start-capture arms it */ }
-  }
-  if (preservedNetworkCapture) {
-    try {
-      await sendDebuggerCommand({ tabId }, 'Network.enable');
-      networkCaptures.set(tabId, preservedNetworkCapture);
-    } catch {
-      // Leave capture cleared rather than arm a half-attached Network domain;
-      // the next start-capture re-arms cleanly.
-    }
+  // These domains are independent. Arm dialog tracking even if Runtime is frozen.
+  const [, , network] = await Promise.allSettled([
+    sendDebuggerCommand({ tabId }, 'Page.enable'),
+    sendDebuggerCommand({ tabId }, 'Runtime.enable'),
+    sendDebuggerCommand({ tabId }, 'Network.enable'),
+    armOopifAutoAttach(tabId),
+    sendDebuggerCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }, 3_000),
+  ]);
+  if (attached.has(tabId) && network.status === 'fulfilled' && (preservedNetworkCapture || aggressiveRetry)) {
+    networkCaptures.set(tabId, preservedNetworkCapture ?? { patterns: [], entries: [], requestToIndex: new Map() });
   }
 }
 
@@ -566,7 +538,10 @@ function noteOopif(tabId: number, info: { targetId: string; type: string; url: s
 function trackOopifs(source: chrome.debugger.Debuggee, method: string, params: any): void {
   const tabId = source.tabId; if (!tabId) return;
   if (method === 'Target.attachedToTarget' && params?.sessionId && params?.targetInfo) noteOopif(tabId, params.targetInfo, params.sessionId, (source as { sessionId?: string }).sessionId);
-  else if (method === 'Target.detachedFromTarget' && params?.targetId) oopifByTab.get(tabId)?.delete(params.targetId);
+  else if (method === 'Target.detachedFromTarget') {
+    const frames = oopifByTab.get(tabId);
+    if (frames) for (const [id, frame] of frames) if (frame.sessionId === params?.sessionId) frames.delete(id);
+  }
   else if (method === 'Target.targetInfoChanged' && params?.targetInfo?.targetId) { const e = oopifByTab.get(tabId)?.get(params.targetInfo.targetId); if (e) e.url = params.targetInfo.url; }
 }
 
@@ -760,6 +735,16 @@ export function hasActiveNetworkCapture(tabId: number): boolean {
 
 
 export async function detach(tabId: number): Promise<void> {
+  const pending = detaching.get(tabId);
+  if (pending) return pending;
+  const job = detachNow(tabId).finally(() => detaching.delete(tabId));
+  detaching.set(tabId, job);
+  return job;
+}
+
+async function detachNow(tabId: number): Promise<void> {
+  // A release during tabs.get/attach must not leave a debugger on a returned tab.
+  if (!attached.has(tabId)) await attaching.get(tabId)?.catch(() => {});
   oopifByTab.delete(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
@@ -788,10 +773,15 @@ export function registerListeners(): void {
       noteConsole(source.tabId, 'error', `Uncaught ${d.exception?.description ?? d.text ?? 'exception'}`, d.url, d.lineNumber);
       return;
     }
+    if (method === 'Page.javascriptDialogOpening' && params?.type === 'beforeunload' && expectedUnloads.has(source.tabId)) {
+      void sendDebuggerCommand(source, 'Page.handleJavaScriptDialog', { accept: true }, 2000).catch(() => {});
+      return;
+    }
     if (method === 'Page.javascriptDialogOpening') { if (!dialogs.has(source.tabId)) noteDialog(source.tabId, { type: params?.type ?? 'alert', message: String(params?.message ?? ''), defaultPrompt: params?.defaultPrompt, url: params?.url, openedAt: Date.now(), sessionId: source.sessionId }); }
     else if (method === 'Page.javascriptDialogClosed') noteDialog(source.tabId, null);
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
+    expectedUnloads.delete(tabId);
     consoleLogs.delete(tabId);
     for (const k of [...directTargets.keys()]) if (k.startsWith(`${tabId}:`)) directTargets.delete(k);
     dialogs.delete(tabId); dialogWaiters.delete(tabId); dialogClosedWaiters.delete(tabId);

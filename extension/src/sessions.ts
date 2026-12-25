@@ -1,3 +1,4 @@
+import { withUnload } from './beforeunload';
 import { closeMismatch, discoverTabs, type TabDiscoveryOptions, type TabInventoryEntry } from '../../src/shared/api-contract';
 /**
  * Sessions & tab leases — tabs are the user's property.
@@ -9,6 +10,32 @@ import { closeMismatch, discoverTabs, type TabDiscoveryOptions, type TabInventor
 import type { BrowserEvent, CloseTabFailure, CloseTabRequest, CloseUserTabsResult } from '../../src/protocol.js';
 import * as executor from './cdp';
 import * as identity from './identity';
+
+async function removeTab(tabId: number): Promise<void> {
+  let onRemoved!: (id: number) => void;
+  let timer!: ReturnType<typeof setTimeout>;
+  const gone = new Promise<void>(resolve => {
+    onRemoved = id => { if (id === tabId) resolve(); };
+    chrome.tabs.onRemoved.addListener(onRemoved);
+  });
+  async function missing() {
+    return chrome.tabs.get(tabId).then(tab => !tab, error => /No tab with id|tab not found/i.test(String(error)));
+  }
+  async function request() {
+    try { await chrome.tabs.remove(tabId); }
+    catch (error) { if (await missing()) return; throw error; }
+    if (await missing()) return;
+    await gone;
+  }
+  try {
+    await Promise.race([gone, request(), new Promise<void>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Tab ${tabId} did not close within 2s`)), 2000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+    chrome.tabs.onRemoved.removeListener(onRemoved);
+  }
+}
 
 export type Origin = 'agent' | 'user';
 export type Mark = 'deliverable' | 'handoff' | null;
@@ -239,8 +266,7 @@ export class SessionManager {
     } catch (error) {
       stopLoadWatch();
       if (createdId >= 0) {
-        await executor.detach(createdId).catch(() => {});
-        try { await chrome.tabs.remove(createdId); }
+        try { await withUnload(createdId, true, () => removeTab(createdId)); }
         catch {
           const survivor = await chrome.tabs.get(createdId).catch(() => null);
           if (survivor) {
@@ -373,7 +399,7 @@ export class SessionManager {
           const mismatch = closeMismatch(tabId, expect, { url: now.pendingUrl || now.url, active: Boolean(now.active), visible: shownIn(front)(now), pinned: Boolean(now.pinned), origin: this.originOf(tabId) });
           if (mismatch) return mismatch;
         }
-        await chrome.tabs.remove(tabId);
+        await removeTab(tabId);
         return null;
       } catch (error) { return { tabId, code: 'close_failed', reason: String(error) }; }
     }));
@@ -414,23 +440,18 @@ export class SessionManager {
     const lease = s.leases.get(tabId);
     if (!lease) throw new SessionError('page_not_in_session', `tab ${tabId} is not controlled by this session`);
     const page = identity.pageId(tabId);
-    await executor.detach(tabId).catch(() => {});
-    await this.hideCursor(tabId);
     if (op === 'close') {
-      const preferred = s.preferredTabId;
-      s.leases.delete(tabId); // onRemoved may fire before chrome.tabs.remove resolves
-      if (preferred === tabId) s.preferredTabId = null;
-      try { await chrome.tabs.remove(tabId); }
-      catch (error) {
-        const missing = await chrome.tabs.get(tabId).then(() => false, (getError: unknown) => /No tab with id/i.test(String(getError)));
-        if (!missing) {
-          s.leases.set(tabId, lease);
-          s.preferredTabId = preferred;
-          throw new SessionError('tab_close_failed', `Could not close tab ${tabId}: ${String(error)}`);
-        }
+      // Keep ownership until Chrome confirms removal, including while a prompt is open.
+      try { await withUnload(tabId, lease.origin === 'agent', () => removeTab(tabId)); }
+      catch (error) { throw new SessionError('tab_close_failed', `Could not close tab ${tabId}: ${String(error)}`); }
+      if (s.leases.delete(tabId)) {
+        if (s.preferredTabId === tabId) s.preferredTabId = null;
+        this.emit({ kind: 'tab_closed', session: s.key, page, tabId, origin: lease.origin });
       }
-      this.emit({ kind: 'tab_closed', session: s.key, page, tabId, origin: lease.origin });
+      void executor.detach(tabId).catch(() => {});
     } else {
+      await executor.detach(tabId).catch(() => {});
+      await this.hideCursor(tabId);
       if (lease.origin === 'agent') {
         try {
           if (!lease.nativeMute) await chrome.tabs.update(tabId, { muted: false });
@@ -468,28 +489,37 @@ export class SessionManager {
       if (!s.leases.has(tabId)) throw new SessionError('page_not_in_session', `Cannot keep tab ${k.page}: it is not owned by this session`);
       keepByTab.set(tabId, k.status);
     }
-    for (const lease of [...s.leases.values()]) {
+    const outcomes = await Promise.all([...s.leases.values()].map(async lease => {
       const status = keepByTab.get(lease.tabId) ?? lease.mark ?? null;
       const page = identity.pageId(lease.tabId);
       if (status === 'handoff' && !closing) {
         await executor.detach(lease.tabId).catch(() => {});
         await this.hideCursor(lease.tabId);
         lease.state = 'handoff'; lease.mark = 'handoff';
-        retained.push(page); continue;
+        return { page, outcome: 'retained' as const };
       }
       const op = status === 'deliverable' || status === 'handoff' || lease.origin === 'user' ? 'release' : 'close';
       try {
         await this.endTab(s, lease.tabId, op);
-        if (op === 'close') closed.push(page); else released.push(page);
+        return { page, outcome: op } as const;
       } catch (error) {
-        failed.push({ page, reason: error instanceof Error ? error.message : String(error) });
+        const reason = error instanceof Error ? error.message : String(error);
         // The session is ending, so nobody is left to retry: let go of the tab, or it stays claimed and out of everyone's reach.
         if (closing) {
           s.leases.delete(lease.tabId);
-          if (op === 'close') this.leftover.add(lease.tabId); else this.released.add(lease.tabId);
+          if (op === 'close') {
+            this.leftover.add(lease.tabId);
+            void executor.detach(lease.tabId).catch(() => {});
+          } else this.released.add(lease.tabId);
           this.emit({ kind: 'tab_released', session: s.key, page, tabId: lease.tabId, origin: lease.origin });
         }
+        return { page, reason, outcome: 'failed' as const };
       }
+    }));
+    for (const result of outcomes) {
+      if (result.outcome === 'failed') failed.push({ page: result.page, reason: result.reason });
+      else if (result.outcome === 'retained') retained.push(result.page);
+      else (result.outcome === 'close' ? closed : released).push(result.page);
     }
     s.preferredTabId = null;
     if (s.leases.size === 0) { s.groupId = null; if (s.idleTimer) clearTimeout(s.idleTimer); this.sessions.delete(s.key); }
@@ -511,9 +541,11 @@ export class SessionManager {
     const known = [this.released.delete(tabId), this.leftover.delete(tabId)];
     if (known.some(Boolean)) void this.persist();
     for (const s of this.sessions.values()) {
-      if (!s.leases.delete(tabId)) continue;
+      const lease = s.leases.get(tabId);
+      if (!lease) continue;
+      s.leases.delete(tabId);
       if (s.preferredTabId === tabId) s.preferredTabId = null;
-      this.emit({ kind: 'tab_closed', session: s.key, page: identity.pageId(tabId), tabId });
+      this.emit({ kind: 'tab_closed', session: s.key, page: identity.pageId(tabId), tabId, origin: lease.origin });
       void this.persist();
     }
   }
