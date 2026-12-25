@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- feat: the tools of 0.0.x (`js`, `js_reset`, `tabs_list`, `tab_observe`, `tab_act`, …) still answer local clients that call them, so scripts and sessions from before an update keep working. They are not listed: agents see the four `browser_*` tools. Site adapters stay removed: `sites_search` finds nothing and `site_run` fails with `unknown_site`
 - fix: a page with unsaved changes no longer blocks its tab. Chrome's "Leave site?" prompt held up close, `goto`, reload, back and forward in tabs the agent opened; the page's `beforeunload` handlers are now removed right before those actions, and a prompt that still opens is accepted. Tabs the user opened keep the prompt. A tab is reported closed only once Chrome has removed it (`tab_close_failed`, or `close_failed` in `user.close`, when it stays) (#26)
 - fix: `goBack` and `goForward` move exactly one history entry. Chrome skipped pages nobody had clicked on, so going back after two `goto`s failed or went too far
 - fix: `goto` a URL that redirects back to the current page returns when it has loaded (about 15 ms) instead of waiting the full 15 s

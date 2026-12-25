@@ -13,6 +13,7 @@ import { JsSession, safeStringify, type JsGuestFactory } from './js-session.js';
 import { createPwHost } from '../api/pw-host.js';
 import { buildInstructions, guide, listDocs, readDocForContext, topics, type DocContext } from '../docs/manifest.js';
 import { browserSkills } from '../docs/skill.js';
+import { hideLegacyTools, registerLegacyTools } from './legacy.js';
 import { redactContent, redactValue } from '../shared/redact.js';
 
 type Content = Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
@@ -68,11 +69,13 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   state.caller = remote ? 'remote' : 'local';
   const docCtx = (): DocContext => ({ backend: rt.backend(), capabilities: rt.features(), ...(remote && { caller: 'remote' as const }) });
   const server = new McpServer({ name: 'browsermcp', version: opts.version ?? getPackageVersion() }, {
-    capabilities: { tools: { listChanged: true }, resources: { listChanged: true }, logging: {} },
+    // Without `tools` here, the SDK installs its tool handlers (and this capability) at the first registerTool, after hideLegacyTools.
+    capabilities: { resources: { listChanged: true }, logging: {} },
     instructions: buildInstructions(docCtx()),
     // The docs again as the `browser` skill, for clients with the MCP Skills extension.
     extensions: [browserSkills(docCtx)],
   });
+  if (!remote) hideLegacyTools(server);
 
   // Every tool result leaves through here, so secret field values are removed here once, whatever code read them.
   // Log notifications (below) pass the same filter.
@@ -263,6 +266,16 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     if (!d) throw new ActionError('unknown_doc', `no topic "${topic}"`, 'Call browser_docs without a topic to see the topics.');
     return ok(d);
   }, 'browser_docs'));
+
+  if (!remote) registerLegacyTools(server, {
+    rt, sessionId, api, run, ok, signal: requestSignal,
+    docs: (name, member) => {
+      const topic = !name || ['js-tool', 'api-use', 'repl-session', 'guide'].includes(name) ? undefined : name;
+      const doc = topic ? readDocForContext(topic, docCtx(), member) : guide(docCtx());
+      if (!doc) throw new ActionError('unknown_doc', `no doc "${name}"`, 'Call docs_get without a name.');
+      return doc;
+    },
+  });
 
   // The skill's files follow the browser's features; tell clients the resources changed so they fetch it again.
   const onFeaturesChanged = (): void => { if (server.isConnected()) server.sendResourceListChanged(); };

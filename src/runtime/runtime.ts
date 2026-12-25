@@ -35,6 +35,8 @@ export interface SessionState {
   tabLocks: Map<string, Promise<void>>;
   capabilities: Set<string>;
   js?: JsSession;
+  /** The REPL of the 0.0.x `js` tool, for clients that still call it (src/mcp/legacy.ts). */
+  legacyJs?: JsSession;
   observationSeq: number;
   /** Most recent immutable observation per tab; replaced on fresh capture, cleared on release. */
   observations: Map<string, ObserveResult>;
@@ -374,6 +376,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     const s = this.sessions.get(id);
     if (!s) return;
     await s.js?.dispose();
+    await s.legacyJs?.dispose();
     this.sessions.delete(id);
     const page = s.browserPage;
     if (page && opts.finalize !== false && !s.finalized) {
@@ -398,7 +401,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   doctor(): DoctorReport {
     let busySessions = 0;
     for (const s of this.sessions.values()) {
-      if (s.calls > 0 || (s.js && s.js.status().state !== 'idle')) busySessions++;
+      if (s.calls > 0 || [s.js, s.legacyJs].some(js => js && js.status().state !== 'idle')) busySessions++;
     }
     // Without a backend that knows its holders, the tabs each session has a page object for.
     const claimedTabs = this.browserBackend?.claimedTabs?.() ?? [...this.sessions.values()].reduce((n, s) => n + s.pages.size, 0);

@@ -265,7 +265,7 @@ export function createGuest({ post, types = realmTypes, scope, web = false, setG
    */
   function bindings(decoded) {
     const { __host, webmcp: _webmcp, ...rest } = decoded;
-    if (!__host) return { console: consoleObject, ...rest };
+    if (!__host) return { console: consoleObject, nodeRepl: { write: value => emit('write', value), emitImage: async value => emit('image', value) }, ...rest };
     pw = playwright((op, payload) => __host(op, payload));
     const idOf = page => { if (!page || typeof page._id !== 'string') throw Object.assign(new Error('Pass a Page.'), { code: 'invalid_args' }); return page._id; };
     return {

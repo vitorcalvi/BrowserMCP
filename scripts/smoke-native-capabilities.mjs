@@ -228,6 +228,34 @@ try {
   const arrangedNative = await worker.evaluate(id => chrome.tabs.get(id), arranged.id);
   assert.equal(arrangedNative.groupId, arranged.group);
   assert.equal(arrangedNative.mutedInfo.muted, false);
+  // The 0.0.x tools: not listed, but scripts that call them drive real tabs as before.
+  assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), ['browser_docs', 'browser_run_code', 'browser_snapshot', 'browser_tabs']);
+  const legacy = async (name, args = {}, failure = false) => JSON.parse((await tool(name, args, failure)).split('\n')[0]);
+  const legacyJs = async (code, failure = false) => { const r = await legacy('js', { code }, failure); return failure ? r.error : r.value; };
+  const userTabId = await worker.evaluate(async u => (await chrome.tabs.create({ url: u, active: false })).id, url + '?legacy-user');
+  assert.deepEqual(await legacyJs(`await browser.nameSession('Legacy');
+    globalThis.T = await browser.tabs.new(${JSON.stringify(url + '?legacy')});
+    return { sum: await T.evaluate(({add}) => window.mainWorldMarker + add, { arg: { add: 1 } }), known: (await browser.tabs.list()).some(t => t.id === T.id) }`), { sum: 43, known: true });
+  assert.equal(await legacyJs(`const items = (await browser.user.openTabs()).items; const row = items.find(t => t.url.endsWith('?legacy-user'));
+    globalThis.U = await browser.user.claimTab({ tabId: row.tabId }); return row.tabId`), userTabId);
+  assert.equal(await legacyJs('return (await U.observe({ mode: "state" })).state.includes("Ready")'), true);
+  await legacyJs('await U.release()');
+  assert.equal((await worker.evaluate(id => chrome.tabs.get(id), userTabId)).id, userTabId);
+  const legacyTab = await legacyJs('return T.id');
+  const seen = await legacy('tab_observe', { tabId: legacyTab, options: { mode: 'state' } });
+  const ref = /button "Continue"[^\n]*\[ref=([^\]]+)\]/.exec(seen.state)?.[1];
+  assert(ref, seen.state);
+  await legacy('tab_act', { tabId: legacyTab, action: { action: 'click', target: { ref } } });
+  assert.equal(await legacyJs('return await T.evaluate(() => document.querySelector("h1").textContent)'), 'Done');
+  await legacy('navigate_tab', { tabId: legacyTab, url: url + '?legacy-2' });
+  assert((await legacy('tabs_list')).items.some(t => t.tabId === legacyTab && t.url.endsWith('?legacy-2')));
+  const helperTab = await legacyJs(`return (await helper.open_tab({ url: ${JSON.stringify(url + '?legacy-3')} })).tabId`);
+  await legacyJs(`await helper.close_tab({ tabId: ${JSON.stringify(helperTab)} }); await T.close()`);
+  assert.equal((await legacy('tab_observe', { tabId: legacyTab }, true)).ok, false);
+  assert.equal(await worker.evaluate(async () => (await chrome.tabs.query({})).some(t => /\?legacy(-[23])?$/.test(t.url))), false);
+  await legacy('js_reset');
+  assert.equal(await legacyJs('return typeof T'), 'undefined');
+  console.log('Passed: 0.0.x tools (js, helper, tab_observe, tab_act, navigate, claim, release, close) stay callable and unlisted.');
   console.log('Passed: group descriptions, failed mutation cleanup, explicit group ownership and deliverable layout.');
   console.log('Passed: real Chrome query/create/ownership, MCP docs, REPL page evaluation, CDP, event capture, console messages, timeout without replay, reset and finish.');
 } finally {

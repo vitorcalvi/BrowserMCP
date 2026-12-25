@@ -24,6 +24,7 @@ describe('error text names the current API', () => {
     const hits: string[] = [];
     for (const file of [...files('src'), ...files('extension/src')]) {
       if (file.endsWith('main.ts')) continue; // the CLI, where `doctor` is a command
+      if (file.endsWith('legacy-commands.ts')) continue; // the 0.0.x tools themselves: only their callers read this text
       if (file.endsWith('.d.ts') || file.includes('chrome-reference')) continue;
       for (const s of prose(readFileSync(file, 'utf8')))
         for (const re of RETIRED) if (re.test(s)) hits.push(`${file}: ${re} in ${JSON.stringify(s.slice(0, 120))}`);
