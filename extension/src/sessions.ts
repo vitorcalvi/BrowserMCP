@@ -399,9 +399,12 @@ export class SessionManager {
           const mismatch = closeMismatch(tabId, expect, { url: now.pendingUrl || now.url, active: Boolean(now.active), visible: shownIn(front)(now), pinned: Boolean(now.pinned), origin: this.originOf(tabId) });
           if (mismatch) return mismatch;
         }
-        await removeTab(tabId);
+        await withUnload(tabId, this.originOf(tabId) === 'agent', () => removeTab(tabId));
         return null;
-      } catch (error) { return { tabId, code: 'close_failed', reason: String(error) }; }
+      } catch (error) {
+        if (!this.ownerOf(tabId)) void executor.detach(tabId).catch(() => {});
+        return { tabId, code: 'close_failed', reason: String(error) };
+      }
     }));
     const closed = tabs.filter((_, i) => outcomes[i] === null).map(({ tabId }) => tabId);
     const failed = outcomes.filter((outcome): outcome is CloseTabFailure => outcome !== null);

@@ -777,10 +777,15 @@ export function registerListeners(): void {
     }
     if (method === 'Page.javascriptDialogOpening' && params?.type === 'beforeunload' && expectedUnloads.has(source.tabId)) {
       const { message = '', url } = params as { message?: string; url?: string };
+      const tabId = source.tabId;
+      let closed = false;
+      const onClosed = () => { closed = true; };
+      if (!dialogClosedWaiters.has(tabId)) dialogClosedWaiters.set(tabId, new Set());
+      dialogClosedWaiters.get(tabId)!.add(onClosed);
       void sendDebuggerCommand(source, 'Page.handleJavaScriptDialog', { accept: true }, 2000).catch((e) => {
-        // Still open: report it like any other dialog instead of leaving commands to time out.
-        if (!/No dialog is showing|not attached|closed/i.test(String(e))) noteDialog(source.tabId!, { type: 'beforeunload', message, url, openedAt: Date.now(), sessionId: source.sessionId });
-      });
+        // Still open: report it like any other dialog instead of leaving commands to time out. A late reply is not that.
+        if (!closed && !/No dialog is showing|not attached|closed/i.test(String(e))) noteDialog(tabId, { type: 'beforeunload', message, url, openedAt: Date.now(), sessionId: source.sessionId });
+      }).finally(() => dialogClosedWaiters.get(tabId)?.delete(onClosed));
       return;
     }
     if (method === 'Page.javascriptDialogOpening') { if (!dialogs.has(source.tabId)) noteDialog(source.tabId, { type: params?.type ?? 'alert', message: String(params?.message ?? ''), defaultPrompt: params?.defaultPrompt, url: params?.url, openedAt: Date.now(), sessionId: source.sessionId }); }
