@@ -262,8 +262,10 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
   const closing = detaching.get(tabId);
   if (closing) await closing;
   const pending = attaching.get(tabId);
-  if (pending) return pending;
+  if (pending) await pending;
   if (attached.has(tabId)) return;
+  // A release during that shared attach undid it: attach again.
+  if (pending) return ensureAttached(tabId, aggressiveRetry);
   const p = attachNow(tabId, aggressiveRetry).finally(() => attaching.delete(tabId));
   attaching.set(tabId, p);
   return p;
@@ -774,7 +776,11 @@ export function registerListeners(): void {
       return;
     }
     if (method === 'Page.javascriptDialogOpening' && params?.type === 'beforeunload' && expectedUnloads.has(source.tabId)) {
-      void sendDebuggerCommand(source, 'Page.handleJavaScriptDialog', { accept: true }, 2000).catch(() => {});
+      const { message = '', url } = params as { message?: string; url?: string };
+      void sendDebuggerCommand(source, 'Page.handleJavaScriptDialog', { accept: true }, 2000).catch((e) => {
+        // Still open: report it like any other dialog instead of leaving commands to time out.
+        if (!/No dialog is showing|not attached|closed/i.test(String(e))) noteDialog(source.tabId!, { type: 'beforeunload', message, url, openedAt: Date.now(), sessionId: source.sessionId });
+      });
       return;
     }
     if (method === 'Page.javascriptDialogOpening') { if (!dialogs.has(source.tabId)) noteDialog(source.tabId, { type: params?.type ?? 'alert', message: String(params?.message ?? ''), defaultPrompt: params?.defaultPrompt, url: params?.url, openedAt: Date.now(), sessionId: source.sessionId }); }

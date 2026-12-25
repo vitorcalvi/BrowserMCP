@@ -1,4 +1,4 @@
-import { ensureAttached, expectUnload, oopifSessions, sendDebuggerCommand } from './cdp';
+import { ensureAttached, expectUnload, getDialog, handleDialog, oopifSessions, sendDebuggerCommand } from './cdp';
 
 type Frame = { frame: { id: string }; childFrames?: Frame[] };
 type Remote = { objectId?: string };
@@ -76,6 +76,8 @@ export async function disarmBeforeUnload(tabId: number): Promise<number> {
 
 export async function withUnload<T>(tabId: number, agent: boolean, action: () => Promise<T>): Promise<T> {
   if (!agent || !chrome.debugger) return action();
+  // A prompt opened earlier, by the page's own navigation, blocks every other command: answer it first.
+  if (getDialog(tabId)?.type === 'beforeunload') await handleDialog(tabId, true).catch(() => {});
   await disarmBeforeUnload(tabId);
   const stop = expectUnload(tabId);
   try { return await action(); } finally { stop(); }
