@@ -132,10 +132,7 @@ async function handleCommand(cmd: Command): Promise<Result> {
         const tabId = await sessions.resolveTab(s, cmd.page);
         const op = cmd.historyOp ?? 'reload';
         const t = await withUnload(tabId, s.leases.get(tabId)?.origin === 'agent', () =>
-          // With no history entry Chrome rejects; like Playwright, stay on the page instead of failing.
-          waitForLoad(tabId, 15_000, complete, () =>
-            (op === 'reload' ? chrome.tabs.reload(tabId) : op === 'back' ? chrome.tabs.goBack(tabId) : chrome.tabs.goForward(tabId))
-              .catch((e) => console.warn(`[browsermcp] ${op} trigger: ${e instanceof Error ? e.message : String(e)}`))));
+          waitForLoad(tabId, 15_000, complete, () => op === 'reload' ? chrome.tabs.reload(tabId) : stepHistory(tabId, op)));
         const lease = s.leases.get(tabId); if (lease) { lease.url = t.url; lease.title = t.title; }
         return pageScoped(cmd.id, tabId, { op, url: t.url, title: t.title, timedOut: !complete(t) });
       }
@@ -147,6 +144,20 @@ async function handleCommand(cmd: Command): Promise<Result> {
     extensionLogs.push({ level: 'warn', event: cmd.action, message: `${failure.errorCode}: ${failure.error}` });
     return failure;
   }
+}
+
+/**
+ * One entry back or forward, like Playwright. chrome.tabs.goBack skips every page the user never interacted with, so
+ * after two gotos it went too far back or found nothing.
+ */
+async function stepHistory(tabId: number, op: 'back' | 'forward'): Promise<void> {
+  await executor.ensureAttached(tabId);
+  const { currentIndex, entries } = await executor.sendDebuggerCommand<{ currentIndex: number; entries: { id: number; url: string }[] }>({ tabId }, 'Page.getNavigationHistory');
+  const index = currentIndex + (op === 'back' ? -1 : 1);
+  const entry = entries[index];
+  // Agent tabs are born blank: that first entry is ours, not a page to return to.
+  if (!entry || (index === 0 && entry.url === 'about:blank')) throw new Error(`There is no page to go ${op} to in this tab's history.`);
+  await executor.sendDebuggerCommand({ tabId }, 'Page.navigateToHistoryEntry', { entryId: entry.id });
 }
 
 const complete = (tab: chrome.tabs.Tab) => tab.status === 'complete' && Boolean(tab.url) && !tab.pendingUrl;
