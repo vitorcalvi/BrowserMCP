@@ -46,7 +46,8 @@ function query(selector: string, root: Node = document): Element[] {
 
 /** Playwright's elementState throws for states that do not apply (e.g. 'checked' on a text input): read that as "not in this state". */
 function stateOf(el: Element, name: string): { matches: boolean; received: string } {
-  try { const r = injected().elementState(el, name); return { matches: r.matches === true, received: String(r.received ?? '') }; } catch (e) { return { matches: false, received: 'error:' + ((e as Error)?.message || String(e)) }; }
+  // Playwright 1.66 takes the frame's own visibility from its host and reads a missing value as hidden.
+  try { const r = injected().elementState(el, name, true); return { matches: r.matches === true, received: String(r.received ?? '') }; } catch (e) { return { matches: false, received: 'error:' + ((e as Error)?.message || String(e)) }; }
 }
 const is = (el: Element, name: string): boolean => stateOf(el, name).matches;
 

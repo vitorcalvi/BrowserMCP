@@ -77,8 +77,9 @@ try {
   ` }, bundle: true, format: 'esm', platform: 'browser', target: 'chrome120', outfile: join(directory, 'worker.js') });
   context = await chromium.launchPersistentContext(join(directory, 'profile'), {
     ...(process.env.BROWSERMCP_TEST_CHROMIUM && { executablePath: process.env.BROWSERMCP_TEST_CHROMIUM }),
+    // Scale 1: on a Retina display, viewport emulation doubles the size cross-site iframes report (Chromium 159+).
     // BROWSERMCP_TEST_HEADLESS=1 runs without a display (--headless=new keeps extensions).
-    headless: false, args: [...(process.env.BROWSERMCP_TEST_HEADLESS === '1' ? ['--headless=new'] : []), `--disable-extensions-except=${directory}`, `--load-extension=${directory}`, '--site-per-process'], viewport: { width: 1200, height: 900 },
+    headless: false, args: [...(process.env.BROWSERMCP_TEST_HEADLESS === '1' ? ['--headless=new'] : []), `--disable-extensions-except=${directory}`, `--load-extension=${directory}`, '--site-per-process', '--force-device-scale-factor=1'], viewport: { width: 1200, height: 900 },
   });
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   const page = await context.newPage();
