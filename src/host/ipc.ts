@@ -63,9 +63,11 @@ export async function startIpcServer(rt: Runtime, opts: { version: string; probe
     endpoint, instanceId, startedAt,
     close: async () => {
       const stopped = new Promise<void>(resolve => server.close(() => resolve()));
+      // The server can report closed before its sockets do, and their close starts the session cleanup.
+      const closed = [...sockets].map(socket => new Promise<void>(resolve => socket.once('close', () => resolve())));
       for (const socket of sockets) socket.destroy();
       await Promise.all([...connections].map(connection => connection.close()));
-      await stopped;
+      await Promise.all([stopped, ...closed]);
       await Promise.all([...cleanup]);
       removeIpcEndpoint(endpoint);
     },

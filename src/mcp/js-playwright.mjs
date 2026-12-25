@@ -187,6 +187,10 @@ export function createPlaywright({ host, emitImage, toBytes }) {
   const noPage = () => apiError('no_page', 'There is no current page in this session yet.', 'Call await page.goto(url) to open one, await context.newPage(), or borrow a tab the user has open: await user.claim({active:true}).');
 
   // ── Page ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+  function checkContent(options) {
+    if (options?.includeShadow) throw apiError('not_supported', 'content({ includeShadow: true }) is not supported.', 'Use evaluate() to read an open shadow root.');
+  }
+
   class Page {
     constructor(id) {
       this._id = id; this._url = 'about:blank'; this._closed = false;
@@ -206,6 +210,7 @@ export function createPlaywright({ host, emitImage, toBytes }) {
         if (result && typeof result === 'object' && '__url' in result) { this._url = result.__url ?? this._url; if (result.__frames) this._frames = result.__frames; return result.value; }
         return result;
       } catch (error) {
+        if ((op === 'goBack' || op === 'goForward') && error?.message === `There is no page to go ${op === 'goBack' ? 'back' : 'forward'} to in this tab's history.`) return null;
         if (error?.code === 'dialog_open' && error.data?.dialog && this._listeners.dialog.length) {
           // Playwright semantics: a registered dialog listener answers it, and the action that opened it completes.
           await this._dispatchDialog(error.data.dialog);
@@ -230,7 +235,7 @@ export function createPlaywright({ host, emitImage, toBytes }) {
     // navigation
     url() { if (this._id === null) return 'about:blank'; return this._url; }
     async title() { return this._op('title'); }
-    async content() { return this._op('content'); }
+    async content(options) { checkContent(options); return this._op('content'); }
     async goto(url, options = {}) {
       if (typeof url !== 'string') throw apiError('invalid_args', 'page.goto: url must be a string.');
       checkTimeout(options.timeout);
@@ -398,7 +403,7 @@ export function createPlaywright({ host, emitImage, toBytes }) {
     name() { return this._info.name ?? ''; }
     isDetached() { return false; }
     async title() { return this._route.length ? this.evaluate('document.title') : this._page.title(); }
-    async content() { return this._route.length ? this.evaluate('document.documentElement.outerHTML') : this._page.content(); }
+    async content(options) { checkContent(options); return this._route.length ? this.evaluate('document.documentElement.outerHTML') : this._page.content(); }
     async evaluate(fn, arg) { return this._page._op('evaluate', { ...pageFunction(fn, 'frame.evaluate'), arg, frame: this._route }, 'frame.evaluate'); }
     childFrames() { return this._page.frames().filter(f => f._route.length === this._route.length + 1 && f._route.slice(0, -1).every((s, i) => s === this._route[i])); }
     parentFrame() { return this._route.length ? guard(new Frame(this._page, this._route.slice(0, -1)), 'Frame', 'frame') : null; }
@@ -790,7 +795,10 @@ export function createPlaywright({ host, emitImage, toBytes }) {
   class BrowserContext {
     /** This session's open pages: as of the start of this call, plus pages opened through this API since. */
     pages() { return [...pages.values()].filter(p => p._id !== null && !p._closed); }
-    async newPage() { const info = await call('newPage', {}); const page = pageFor(info.page); current = page; return page; }
+    async newPage(options) {
+      if (options?.background === false) throw apiError('not_supported', 'context.newPage({ background: false }) is not supported.', 'New pages open in the background.');
+      const info = await call('newPage', {}); const page = pageFor(info.page); current = page; return page;
+    }
     async cookies(urls) { return call('cookies', { urls: urls === undefined ? undefined : Array.isArray(urls) ? urls : [urls], page: current?._id ?? null }); }
     async addCookies(cookies) { await call('addCookies', { cookies, page: current?._id ?? null }); }
     async clearCookies(options = {}) { await call('clearCookies', { name: options.name, domain: options.domain, path: options.path, page: current?._id ?? null }); }

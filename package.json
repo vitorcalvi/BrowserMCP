@@ -65,5 +65,8 @@
     "typescript": "^5.9.3",
     "vitest": "^4.1.11"
   },
-  "exports": {}
+  "exports": {
+    "./cli": "./dist/src/main.js",
+    "./package.json": "./package.json"
+  }
 }

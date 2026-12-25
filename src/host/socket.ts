@@ -10,19 +10,22 @@ export interface HostProbe { pid: number; browserId: string; instanceId: string;
 /** One bounded control message before the socket becomes an MCP transport. */
 export function readControl(socket: net.Socket, timeoutMs = 5000): Promise<any> {
   return new Promise((resolve, reject) => {
-    let buffer = Buffer.alloc(0);
+    const parts: Buffer[] = [];
+    let length = 0;
     const timer = setTimeout(() => fail(new Error('Host handshake timed out')), timeoutMs);
     const clean = () => { clearTimeout(timer); socket.off('data', data); socket.off('close', closed); socket.off('error', fail); };
     const fail = (error: Error) => { clean(); reject(error); };
     const closed = () => fail(new Error('Host connection closed during handshake'));
     const data = (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      const end = buffer.indexOf(10);
-      if ((end < 0 ? buffer.length : end) > 65536) return fail(new Error('Host handshake too large'));
-      if (end < 0) return;
+      const end = chunk.indexOf(10);
+      length += end < 0 ? chunk.length : end;
+      if (length > 65536) return fail(new Error('Host handshake too large'));
+      if (end < 0) { parts.push(chunk); return; }
       socket.pause(); clean();
-      if (buffer.length > end + 1) socket.unshift(buffer.subarray(end + 1));
-      try { resolve(JSON.parse(buffer.subarray(0, end).toString())); } catch (error) { reject(error); }
+      if (chunk.length > end + 1) socket.unshift(chunk.subarray(end + 1));
+      parts.push(chunk.subarray(0, end));
+      const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, length);
+      try { resolve(JSON.parse(line.toString())); } catch (error) { reject(error); }
     };
     socket.on('data', data); socket.once('close', closed); socket.once('error', fail); socket.resume();
     if (socket.destroyed) closed();

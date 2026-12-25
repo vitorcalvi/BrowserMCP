@@ -1,10 +1,11 @@
 /** Diagnose the installed host and live browser connection. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile } from 'node:child_process';
 import { inspectLaunch, LAUNCHER_PATH, type LaunchHealth } from './launch.js';
 import { NATIVE_HOST_NAME } from '../protocol.js';
-import { nativeHostDirs, runningProfileDirs } from './registration.js';
+import { nativeHostDirs, runningProfileDirsAsync } from './registration.js';
 import type { DoctorReport } from '../runtime/runtime.js';
 import { EXTENSION_ID, EXTENSION_STORE_URL } from './extension.js';
 import { connectHost, HostConnectionError, readHostStates, RUN_DIR, type HostDiagnostic, type HostState } from './state.js';
@@ -20,9 +21,33 @@ export interface DoctorResult {
   advice: string[];
 }
 
-export async function doctor(): Promise<DoctorResult> {
+export async function doctor(browserId?: string): Promise<DoctorResult> {
   const launch = inspectLaunch();
-  const running = runningProfileDirs();
+  const profiles = runningProfileDirsAsync();
+  const chrome = process.platform === 'win32' ? null : promisify(execFile)('pgrep',
+    ['-fl', 'Google Chrome|Chromium|Microsoft Edge|Brave Browser'], { timeout: 3000 })
+    .then(({ stdout }) => stdout.trim().length > 0, () => false);
+  const hosts = readHostStates();
+  const probes: HostDiagnostic[] = [];
+  let state: HostState | null = null;
+  let error: string | undefined;
+  let selectionRequired = false;
+  let report: DoctorReport | undefined;
+  try {
+    const connection = await connectHost(browserId, hosts, probes);
+    state = connection.state;
+    try {
+      const result = await connection.client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } }, { timeout: 1500 });
+      const text = result.content.find(item => item.type === 'text');
+      if (!text || text.type !== 'text' || result.isError) throw new Error('Invalid host status');
+      report = JSON.parse(text.text) as DoctorReport;
+    } finally { await connection.client.close(); }
+  } catch (err) {
+    error = (err as Error).message;
+    selectionRequired = err instanceof HostConnectionError && err.code === 'browser_selection_required';
+  }
+  const health = { ok: Boolean(report), backend: report?.backend, extensionConnected: report?.extension.connected, protocolWarning: report?.extension.protocolWarning, error };
+  const [running, chromeRunning] = await Promise.all([profiles, chrome]);
   const manifests = [...nativeHostDirs(), ...running.map((d) => ({ browser: `profile:${d}`, dir: path.join(d, 'NativeMessagingHosts') }))].map(({ browser, dir }) => {
     const file = path.join(dir, `${NATIVE_HOST_NAME}.json`);
     let launcherExists = false;
@@ -36,30 +61,6 @@ export async function doctor(): Promise<DoctorResult> {
     } catch { /* absent or invalid */ }
     return { browser, file, present: fs.existsSync(file), launcherExists, launcherMatches, authorized };
   });
-  const hosts = readHostStates();
-  const probes: HostDiagnostic[] = [];
-  let state: HostState | null = null;
-  let error: string | undefined;
-  let selectionRequired = false;
-  let report: DoctorReport | undefined;
-  try {
-    const connection = await connectHost(undefined, hosts, probes);
-    state = connection.state;
-    try {
-      const result = await connection.client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } }, { timeout: 1500 });
-      const text = result.content.find(item => item.type === 'text');
-      if (!text || text.type !== 'text' || result.isError) throw new Error('Invalid host status');
-      report = JSON.parse(text.text) as DoctorReport;
-    } finally { await connection.client.close(); }
-  } catch (err) {
-    error = (err as Error).message;
-    selectionRequired = err instanceof HostConnectionError && err.code === 'browser_selection_required';
-  }
-  const health = { ok: Boolean(report), backend: report?.backend, extensionConnected: report?.extension.connected, protocolWarning: report?.extension.protocolWarning, error };
-  let chromeRunning: boolean | null = null;
-  if (process.platform !== 'win32') {
-    try { const out = execFileSync('pgrep', ['-fl', 'Google Chrome|Chromium|Microsoft Edge|Brave Browser'], { encoding: 'utf8', stdio: 'pipe' }); chromeRunning = out.trim().length > 0; } catch { chromeRunning = false; }
-  }
   const advice: string[] = [];
   const registered = manifests.some((m) => m.present && m.launcherExists && m.launcherMatches && m.authorized);
   if (!registered) advice.push('Run `browsermcp setup` to register or repair the browser connection.');

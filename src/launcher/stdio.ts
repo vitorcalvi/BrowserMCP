@@ -7,6 +7,9 @@ import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { McpServer, type Server } from '@modelcontextprotocol/server';
 import type { SkillSource } from '@modelcontextprotocol/server/ext/skills';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import { doctor } from '../host/doctor.js';
+import { EXTENSION_STORE_URL } from '../host/extension.js';
+import { registerAtStartup } from '../host/registration.js';
 import { connectHost, HostConnectionError, readConfig, type HostConnection } from '../host/state.js';
 import { buildInstructions, type DocContext } from '../docs/manifest.js';
 import { browserSkillSource, skillsExtension } from '../docs/skill.js';
@@ -20,7 +23,9 @@ export async function runStdio(opts: { version: string }): Promise<void> {
 async function proxyToHost(version: string, log: (m: string) => void): Promise<void> {
   let browserId = readConfig().browserId;
   let hasConnected = false;
-  let sessionRestarted = false;
+  // Every call admitted before the client was told about a new host session is refused, not just the first one.
+  let restarts = 0;
+  let acknowledgedRestarts = 0;
   const catalog = await localCatalog(version);
   // The Chrome-spawned host restarts whenever the extension's Native port drops — an extension reload, a crash, or the
   // service worker being replaced. When that happens we must NOT kill the client's stdio channel (Codex/Claude don't
@@ -47,7 +52,7 @@ async function proxyToHost(version: string, log: (m: string) => void): Promise<v
       log('host connection closed; will reconnect to the same browser');
     };
     browserId = next.state.browserId;
-    sessionRestarted = hasConnected;
+    if (hasConnected) restarts++;
     hasConnected = true;
     wire(next.client);
     connection = next;
@@ -69,8 +74,8 @@ async function proxyToHost(version: string, log: (m: string) => void): Promise<v
       return fn((await ensure()).client);
     }
   };
-  const failure = (code: string, message: string, hint?: string, retryable = false) => ({
-    content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: { code, message, ...(hint && { hint }), retryable } }) }], isError: true,
+  const failure = (code: string, message: string, hint?: string) => ({
+    content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: { code, message, ...(hint && { hint }), retryable: false } }) }], isError: true,
   });
 
   const discover = async <T>(upstream: (c: Client) => Promise<T>, offline: () => T | Promise<T>): Promise<T> => {
@@ -108,13 +113,21 @@ async function proxyToHost(version: string, log: (m: string) => void): Promise<v
         ? { onprogress: (p) => { void ctx.mcpReq.notify({ method: 'notifications/progress', params: { ...p, progressToken } }); } }
         : {}),
     });
+    const admittedAt = acknowledgedRestarts;
     let upstream: HostConnection;
     try { upstream = await ensure(); } catch (err) {
-      if (err instanceof HostConnectionError) return failure(err.code, err.message, undefined, err.code === 'host_unavailable');
-      throw err;
+      if (!(err instanceof HostConnectionError)) throw err;
+      if (err.code !== 'host_unavailable') return failure(err.code, err.message);
+      const error = { code: err.code, message: err.message, retryable: true, storeUrl: EXTENSION_STORE_URL };
+      const status = r.params.name === 'browser_docs' && r.params.arguments?.topic === 'status'
+        ? await doctor(browserId) : undefined;
+      return { content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error, status }) }], isError: !status };
     }
-    if (sessionRestarted) {
-      sessionRestarted = false;
+    if (admittedAt !== restarts) {
+      // Calls the client sent together arrive one by one: take them all in before it is told.
+      const told = restarts;
+      await new Promise(resolve => setTimeout(resolve, 50));
+      acknowledgedRestarts = Math.max(acknowledgedRestarts, told);
       return failure('session_restarted', 'The browser host reconnected with a new session. REPL bindings and old Tab handles are gone; this call was not executed.', 'Inspect current browser state and recreate bindings before continuing. Do not replay previous mutations blindly.');
     }
     try { return await call(upstream.client); } catch (err) {
@@ -144,5 +157,6 @@ async function proxyToHost(version: string, log: (m: string) => void): Promise<v
   transport.onclose = () => bye('stdio closed');
   process.stdin.once('end', () => bye('stdin ended'));
   await server.connect(transport);
+  void registerAtStartup().catch(err => log(`Host registration failed: ${String(err)}`));
   void watchHost();
 }

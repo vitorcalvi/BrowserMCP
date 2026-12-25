@@ -32,7 +32,8 @@ export async function waitForContent(probe: () => Promise<ContentProbe>, budgetM
     try { last = await probe(); failures = 0; }
     catch { last = null; if (++failures >= 4) return 'unknown'; } // navigating: the next document has no world yet
     const now = Date.now();
-    if (last && !/^(?:about|chrome|chrome-error|edge|brave):/i.test(last.href)) {
+    if (last && /^(?:about|chrome|chrome-error|edge|brave):/i.test(last.href)) last = null;
+    if (last) {
       if (last.ready === 'complete') loadedAt ??= now;
       if (last.chars >= ENOUGH_CHARS) return 'ready';
       same = last.chars === previous ? same + 1 : 0;

@@ -30,6 +30,7 @@ export interface SessionState {
   browserPagePromise?: Promise<RuntimePage>;
   /** One page object per tab (same bridge, own identity); the session page above carries no tab and serves session-scope calls. */
   pages: Map<string, RuntimePage>;
+  pendingPages?: Map<string, Promise<RuntimePage>>;
   /** Per-tab serialization of page operations. */
   tabLocks: Map<string, Promise<void>>;
   capabilities: Set<string>;
@@ -127,6 +128,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   readonly sessions = new Map<string, SessionState>();
   bridge: ExtensionBridge | null;
   private readonly browserBackend?: BrowserBackend;
+  private readonly unsubscribeBridge?: () => void;
   private readonly unsubscribeBackend?: () => void;
   readonly cursorEnabled: boolean;
   readonly startedAt = Date.now();
@@ -155,10 +157,23 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       }
       this.emit('browser-event', e);
     };
-    this.bridge?.on('event', onEvent);
     this.unsubscribeBackend = this.browserBackend?.subscribe(onEvent);
-    this.bridge?.on('hello', () => this.emit('features-changed', this.features()));
-    this.bridge?.on('close', () => { for (const s of this.sessions.values()) { s.browserPage = undefined; s.pages.clear(); } this.emit('features-changed', []); });
+    const bridge = this.bridge;
+    if (bridge) {
+      const onHello = () => this.emit('features-changed', this.features());
+      const onClose = () => {
+        for (const s of this.sessions.values()) { s.browserPage = undefined; s.pages.clear(); s.pendingPages?.clear(); }
+        this.emit('features-changed', []);
+      };
+      bridge.on('event', onEvent);
+      bridge.on('hello', onHello);
+      bridge.on('close', onClose);
+      this.unsubscribeBridge = () => {
+        bridge.off('event', onEvent);
+        bridge.off('hello', onHello);
+        bridge.off('close', onClose);
+      };
+    }
   }
 
   backend(): Backend {
@@ -200,9 +215,18 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     const s = this.session(sessionId);
     const existing = s.pages.get(pageId);
     if (existing) return existing;
-    const page = await this.createPage({ session: `mcp:${sessionId}`, page: pageId });
-    s.pages.set(pageId, page);
-    return page;
+    const pending = s.pendingPages ??= new Map();
+    const existingRequest = pending.get(pageId);
+    if (existingRequest) return existingRequest;
+    const request = this.createPage({ session: `mcp:${sessionId}`, page: pageId });
+    pending.set(pageId, request);
+    try {
+      const page = await request;
+      if (pending.get(pageId) === request) s.pages.set(pageId, page);
+      return page;
+    } finally {
+      if (pending.get(pageId) === request) pending.delete(pageId);
+    }
   }
   recordChange(sessionId: string, change: SessionChange): void {
     const state = this.sessions.get(sessionId);
@@ -330,6 +354,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     state.observations.delete(pageId);
     state.refFrames.delete(pageId);
     state.pages.delete(pageId);
+    state.pendingPages?.delete(pageId);
     state.tabLocks.delete(pageId);
     for (const cache of [state.webmcpCatalogs, state.lastObserve]) {
       for (const key of cache.keys()) if (key.startsWith(`${pageId}:`)) cache.delete(key);
@@ -361,6 +386,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
 
   async shutdown(): Promise<void> {
     for (const id of [...this.sessions.keys()]) await this.closeSession(id);
+    this.unsubscribeBridge?.();
     this.unsubscribeBackend?.();
     await this.browserBackend?.dispose();
   }
