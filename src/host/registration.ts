@@ -6,10 +6,13 @@ import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { NATIVE_HOST_NAME } from '../protocol.js';
-import { writeLauncher, inspectLaunch, LAUNCHER_PATH } from './launch.js';
+import { writeLauncher, launcherIsDead, LAUNCHER_PATH } from './launch.js';
+import { BROWSERMCP_DIR } from '../lib/paths.js';
 import { EXTENSION_ID } from './extension.js';
 
 const MANIFEST_FILENAME = `${NATIVE_HOST_NAME}.json`;
+/** Left by `uninstall`: starting an MCP client must not register the browser again. `setup` removes it. */
+const UNINSTALLED_FILE = path.join(BROWSERMCP_DIR, 'uninstalled');
 
 type Target = { browser: string; dir: string };
 type SetupOptions = { browsers?: string[]; userDataDirs?: string[] };
@@ -62,13 +65,14 @@ export function nativeHostDirs(): Target[] {
  * test harnesses). Chrome resolves user-level Native Messaging hosts under that directory, so the manifest must be
  * written there too — the single most common reason initial setup "did nothing".
  */
-function profileDirs(out: string): string[] {
+export function profileDirs(out: string): string[] {
   const dirs = new Set<string>();
   for (const line of out.split('\n')) {
     if (!/chrome|chromium|edge|brave/i.test(line)) continue;
-    const m = /--user-data-dir=("([^"]+)"|(\S+))/.exec(line);
-    const d = m?.[2] ?? m?.[3];
-    if (d && fs.existsSync(d)) dirs.add(d);
+    // `ps` drops quotes: a path with spaces ends at the next option or the end of the line.
+    const d = [/--user-data-dir="([^"]+)"/, /--user-data-dir=(.+?)(?= --|$)/, /--user-data-dir=(\S+)/]
+      .map((pattern) => pattern.exec(line)?.[1].trimEnd()).find((dir) => dir && fs.existsSync(dir));
+    if (d) dirs.add(d);
   }
   return [...dirs];
 }
@@ -108,24 +112,27 @@ function needsManifest(file: string): boolean {
 }
 
 function register(destinations: Target[], repairOnly: boolean) {
-  const launcher = repairOnly && inspectLaunch().ready ? LAUNCHER_PATH : writeLauncher(path.join(projectRoot(), 'dist', 'src', 'main.js'));
+  const launcher = repairOnly && !launcherIsDead() ? LAUNCHER_PATH : writeLauncher(path.join(projectRoot(), 'dist', 'src', 'main.js'));
   const manifest = { name: NATIVE_HOST_NAME, description: 'BrowserMCP browser runtime host', path: launcher, type: 'stdio', allowed_origins: [`chrome-extension://${EXTENSION_ID}/`] };
   const manifests: Array<{ browser: string; file: string; written: boolean }> = [];
   for (const { browser, dir } of destinations) {
     const file = path.join(dir, MANIFEST_FILENAME);
     if (repairOnly && !needsManifest(file)) continue;
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
-    manifests.push({ browser, file, written: true });
     if (process.platform === 'win32' && dir === nativeHostDirs()[0].dir) {
       execFileSync('reg', ['add', `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`, '/ve', '/t', 'REG_SZ', '/d', file, '/f'], { stdio: 'pipe' });
     }
+    // Written last: a failed registry write is tried again at the next start.
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
+    manifests.push({ browser, file, written: true });
   }
   return { launcher, manifests };
 }
 
 export function registerHost(opts: SetupOptions = {}) {
-  return register(targetList(opts, runningProfileDirs()), false);
+  const result = register(targetList(opts, runningProfileDirs()), false);
+  fs.rmSync(UNINSTALLED_FILE, { force: true });
+  return result;
 }
 
 export function ensureHostRegistered(opts: { targets?: Target[] } = {}): string[] {
@@ -134,11 +141,17 @@ export function ensureHostRegistered(opts: { targets?: Target[] } = {}): string[
 }
 
 export async function registerAtStartup(): Promise<void> {
-  if (process.env.BROWSERMCP_NO_REGISTER === '1') return;
-  ensureHostRegistered({ targets: targetList({}, await runningProfileDirsAsync()) });
+  if (process.env.BROWSERMCP_NO_REGISTER === '1' || fs.existsSync(UNINSTALLED_FILE)) return;
+  const targets = targetList({}, await runningProfileDirsAsync());
+  const isProfile = (t: Target) => t.browser.startsWith('profile:');
+  const registered = targets.filter((t) => !isProfile(t) && fs.existsSync(path.join(t.dir, MANIFEST_FILENAME)));
+  // Setup may have been run for some browsers only: repair those, add no others.
+  ensureHostRegistered({ targets: registered.length ? [...registered, ...targets.filter(isProfile)] : targets });
 }
 
 export function unregisterHost(): string[] {
+  fs.mkdirSync(BROWSERMCP_DIR, { recursive: true });
+  fs.writeFileSync(UNINSTALLED_FILE, '');
   const removed: string[] = [];
   for (const { dir } of [...nativeHostDirs(), ...runningProfileDirs().map((d) => ({ dir: path.join(d, 'NativeMessagingHosts') }))]) {
     const file = path.join(dir, `${NATIVE_HOST_NAME}.json`);

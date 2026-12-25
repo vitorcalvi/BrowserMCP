@@ -160,7 +160,11 @@ export async function evaluateMain(tabId: number, frameId: string | null, expres
   // Context ids are session-local. Dispatch on the session selected above.
   const r = await (target
     ? executor.sendCommandInFrameTarget(tabId, frameId, 'Runtime.evaluate', params, aggressive, timeoutMs)
-    : executor.sendDebuggerCommand({ tabId }, 'Runtime.evaluate', params, timeoutMs)) as { result?: { value?: unknown }; exceptionDetails?: { exception?: { description?: string }; text?: string } };
+    : executor.sendDebuggerCommand({ tabId }, 'Runtime.evaluate', params, timeoutMs).catch((err: Error) => {
+      if (!/Cannot find context|context with specified id/i.test(err.message)) throw err;
+      if (mainContexts.get(k) === ctx) mainContexts.delete(k);
+      throw Object.assign(new Error(err.message), { code: 'frame_unreachable', hint: 'The frame navigated; retry.' });
+    })) as { result?: { value?: unknown }; exceptionDetails?: { exception?: { description?: string }; text?: string } };
   if (r.exceptionDetails) {
     const msg = r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'evaluate failed';
     if (/Cannot find context|context with specified id|Execution context was destroyed/i.test(msg)) { mainContexts.delete(k); throw Object.assign(new Error(msg), { code: 'frame_unreachable', hint: 'The frame navigated; retry.' }); }

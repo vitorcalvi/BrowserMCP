@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { EXTENSION_STORE_URL } from '../src/host/extension.js';
+import { profileDirs } from '../src/host/registration.js';
 import { NATIVE_HOST_NAME } from '../src/protocol.js';
 
 describe('embedding BrowserMCP', () => {
@@ -77,6 +78,48 @@ describe('embedding BrowserMCP', () => {
     fs.writeFileSync(manifest, original);
     expect.soft(register().written).toEqual([]);
     expect(fs.readFileSync(manifest, 'utf8')).toBe(original);
+  });
+
+  it('leaves a launcher without an installation record alone', () => {
+    const { launcher } = register();
+    fs.rmSync(path.join(home, '.browsermcp', 'installation.json'));
+    fs.writeFileSync(launcher, 'my own launcher');
+    expect(register().written).toEqual([]);
+    expect(fs.readFileSync(launcher, 'utf8')).toBe('my own launcher');
+  });
+
+  it('replaces a launcher whose recorded program is gone', () => {
+    const { launcher } = register();
+    const record = path.join(home, '.browsermcp', 'installation.json');
+    fs.writeFileSync(record, JSON.stringify({ ...JSON.parse(fs.readFileSync(record, 'utf8')), entry: path.join(home, 'gone.js') }));
+    fs.writeFileSync(launcher, 'dead');
+    expect(register().ready).toBe(true);
+  });
+
+  it('keeps the browsers chosen in setup and stays off after uninstall', () => {
+    const result = child(`
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { nativeHostDirs, registerHost, registerAtStartup, unregisterHost } from './src/host/registration.ts';
+      const [first, second] = nativeHostDirs();
+      const has = () => [first, second].map(({ dir }) => fs.existsSync(path.join(dir, '${NATIVE_HOST_NAME}.json')));
+      const steps = {};
+      registerHost({ browsers: [second.browser] }); await registerAtStartup(); steps.chosen = has();
+      unregisterHost(); await registerAtStartup(); steps.uninstalled = has();
+      registerHost({ browsers: [first.browser] }); steps.setup = has();
+      fs.rmSync(path.join(first.dir, '${NATIVE_HOST_NAME}.json')); await registerAtStartup(); steps.repaired = has()[0];
+      console.log(JSON.stringify(steps));
+    `);
+    expect(result).toEqual({ chosen: [false, true], uninstalled: [false, false], setup: [true, false], repaired: true });
+  });
+
+  it('reads profile paths with spaces from the process list', () => {
+    const [short, long] = ['Chrome', 'Chrome Profile'].map(name => path.join(home, name));
+    for (const profile of [short, long]) fs.mkdirSync(profile);
+    const found = (args: string) => profileDirs(`/opt/chrome --user-data-dir=${args}`);
+    expect(found(`${long} --headless`)).toEqual([long]);
+    expect(found(long)).toEqual([long]);
+    expect(found(`${short} about:blank`)).toEqual([short]);
   });
 
   it('skips registration when disabled', () => {

@@ -73,6 +73,11 @@ export function writeLauncher(main: string): string {
 
 export type LaunchHealth = { ready: boolean; launcher: string; node?: string; entry?: string; errors: string[] };
 
+/** True when the launcher cannot start. One without a usable record may still work, so automatic repair leaves it alone. */
+export function launcherIsDead(): boolean {
+  return !fs.existsSync(LAUNCHER_PATH) || inspectLaunch().errors.some((e) => /^(Node runtime|Program entry) missing/.test(e));
+}
+
 /** Inspect next-start dependencies even while a previous host process is still healthy. */
 export function inspectLaunch(): LaunchHealth {
   const result: LaunchHealth = { ready: false, launcher: LAUNCHER_PATH, errors: [] };

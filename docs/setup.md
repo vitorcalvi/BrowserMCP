@@ -47,7 +47,7 @@ For Homebrew installations, setup uses the corresponding formula's stable `opt` 
 
 Use a release that exports `@jackwener/browsermcp/cli` and `@jackwener/browsermcp/package.json`. Resolve both with `require.resolve`. Pass the CLI path and `stdio` to Node and read package metadata from the second path. With Electron, set `ELECTRON_RUN_AS_NODE=1` for the child. The generated launcher remembers this setting.
 
-At startup, stdio registers missing Native Messaging manifests and repairs paths to missing launchers. It preserves working launchers and logs failures to stderr. Set `BROWSERMCP_NO_REGISTER=1` to disable automatic registration.
+At startup, stdio registers missing Native Messaging manifests and repairs paths to missing launchers. It preserves working launchers and logs failures to stderr. If setup registered only some browsers, it adds no others. After `browsermcp uninstall` it does nothing until `browsermcp setup` runs again. Set `BROWSERMCP_NO_REGISTER=1` to disable automatic registration.
 
 While the host is offline, call `browser_docs` with `{"topic":"status"}`. The JSON text contains `ok: false`, `error.code: "host_unavailable"`, and local diagnostics including `status.extension.storeUrl`. Other host-unavailable tool errors include `error.storeUrl`.
 
