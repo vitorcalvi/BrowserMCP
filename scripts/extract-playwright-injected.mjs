@@ -11,8 +11,11 @@ const bundle = readFileSync(resolve(dirname(require.resolve('playwright-core/pac
 const marker = "packages/playwright-core/src/generated/injectedScriptSource.ts";
 const at = bundle.indexOf(marker);
 if (at < 0) throw new Error('injectedScriptSource marker not found');
-const assign = bundle.indexOf("source4 = '", at);
-const start = assign + 'source4 = '.length;
+// The bundler numbers the variable (source4, source5, …), and the number changes between releases.
+const assign = /source\d* = (?=')/g;
+assign.lastIndex = at;
+if (!assign.exec(bundle)) throw new Error('injectedScriptSource assignment not found');
+const start = assign.lastIndex;
 let i = start + 1;
 while (i < bundle.length) { if (bundle[i] === '\\') { i += 2; continue; } if (bundle[i] === "'") break; i++; }
 const literal = bundle.slice(start, i + 1);
