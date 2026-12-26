@@ -32,6 +32,7 @@
     "pack:store": "npm run build && node scripts/pack-extension.mjs store",
     "pack:manual": "npm run build && node scripts/pack-extension.mjs manual",
     "smoke:native": "node scripts/smoke-native-capabilities.mjs",
+    "smoke:live": "node scripts/smoke-live.mjs",
     "generate:chrome": "node scripts/gen-chrome-reference.mjs"
   },
   "files": [

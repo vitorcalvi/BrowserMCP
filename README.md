@@ -146,6 +146,7 @@ npm run smoke:setup      # isolated setup and Native Messaging end-to-end check
 npm run smoke:feedback   # real Chromium + extension: what an agent observes, does and verifies
 npm run smoke:observation  # real Chromium + extension: frames, shadow DOM, refs, reads, pagination
 npm run smoke:native     # real Chromium + extension through MCP, the REPL and the native bridge
+npm run smoke:live       # your own Chrome with the installed BrowserMCP; uses only tabs it opens
 ```
 
 The three real-browser checks need Chromium (`BROWSERMCP_TEST_CHROMIUM` to point at it) and run without a display with `BROWSERMCP_TEST_HEADLESS=1`.
